@@ -1,0 +1,258 @@
+import { useSyncExternalStore } from "react";
+import { STATIONS, LESSON } from "./data";
+import { publish, TOPIC_PROGRESS, TOPIC_ROSTER, TOPIC_COMP, encodeComp, decodeComp, type RemoteMsg, type SyncStatus } from "./sync";
+
+export type StationResult = { points: number; correct: number; total: number; attempts: number; done: boolean; at: number };
+export type Student = {
+  id: string;
+  name: string;
+  section: "أ" | "ب";
+  attempts: number; // number of journeys started
+  results: Record<number, StationResult>;
+  current: number; // index 0..11 (12 = finished)
+  startedAt?: number;
+  finishedAt?: number;
+  lastActivity?: number;
+  final?: { score: number; total: number; at: number; answers: number[] };
+};
+export type Settings = {
+  school: string; grade: string; subject: string; teacher: string;
+  sectionA: string; sectionB: string; password: string;
+  sfx: boolean; tts: boolean; volume: number; rate: number; quizTime: number;
+  pwV2?: boolean;
+};
+export type Competition = {
+  code: string; name: string; mode: "pvp" | "section"; section: "أ" | "ب";
+  count: number; time: number; createdAt: number;
+  plays: Play[];
+};
+export type Play = { pid: string; name: string; group: number; score: number; correct: number; total: number; done: boolean; at: number };
+type State = {
+  students: Student[];
+  settings: Settings;
+  currentId: string | null;
+  competitions: Competition[];
+  muted: boolean;
+  teacherAuthed: boolean;
+  deleted: Record<string, number>;
+  sync: SyncStatus;
+  lastSync?: number;
+};
+
+const KEY = "hajj-lesson-v1";
+const AUDIO_KEY = "hajj-lesson-audio-v1";
+
+export const defaultSettings: Settings = {
+  school: LESSON.school, grade: LESSON.grade, subject: LESSON.subject, teacher: "علي راجحي",
+  sectionA: "شعبة أ", sectionB: "شعبة ب", password: "139613",
+  sfx: true, tts: true, volume: 0.8, rate: 0.9, quizTime: 20,
+};
+
+const uid = () => Math.random().toString(36).slice(2, 9);
+const seedNames: [string, "أ" | "ب"][] = [
+  ["Ali Rajhi", "أ"], ["محمد أحمد", "أ"], ["عبدالله خالد", "أ"], ["فيصل سعد", "أ"],
+  ["سلمان علي", "ب"], ["يوسف حسن", "ب"], ["عمر ناصر", "ب"], ["تركي فهد", "ب"],
+];
+const newStudent = (name: string, section: "أ" | "ب", id = uid()): Student => ({ id, name, section, attempts: 0, results: {}, current: 0 });
+
+function load(): State {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (raw) {
+      const s = JSON.parse(raw);
+      const settings = { ...defaultSettings, ...s.settings };
+      if (!s.settings?.pwV2) { settings.password = "139613"; }
+      return { deleted: {}, ...s, settings: { ...settings, pwV2: true }, teacherAuthed: !!s.teacherAuthed, sync: "off" };
+    }
+  } catch { /* ignore */ }
+  return {
+    students: seedNames.map(([n, s], i) => newStudent(n, s, `seed-${i + 1}`)),
+    settings: { ...defaultSettings, pwV2: true } as Settings, currentId: null, competitions: [], muted: false, teacherAuthed: false, deleted: {}, sync: "off",
+  };
+}
+
+let state: State = load();
+const listeners = new Set<() => void>();
+function persist() {
+  try { const { sync: _s, ...rest } = state; void _s; localStorage.setItem(KEY, JSON.stringify(rest)); } catch { /* quota */ }
+}
+function set(patch: Partial<State> | ((s: State) => Partial<State>)) {
+  const p = typeof patch === "function" ? patch(state) : patch;
+  state = { ...state, ...p };
+  persist();
+  listeners.forEach((l) => l());
+}
+export function useStore<T>(sel: (s: State) => T): T {
+  return useSyncExternalStore(
+    (l) => { listeners.add(l); return () => listeners.delete(l); },
+    () => sel(state),
+  );
+}
+export const getState = () => state;
+
+export const totalPoints = (st?: Student) => (st ? Object.values(st.results).reduce((a, r) => a + r.points, 0) : 0);
+export const doneCount = (st?: Student) => (st ? Object.values(st.results).filter((r) => r.done).length : 0);
+export const firstUndone = (st: Student) => { const i = STATIONS.findIndex((s) => !st.results[s.id]?.done); return i < 0 ? STATIONS.length : i; };
+export const isFinished = (st?: Student) => !!st && doneCount(st) >= STATIONS.length;
+export const progressPct = (st?: Student) => Math.round((doneCount(st) / STATIONS.length) * 100);
+export const sectionLabel = (sec: "أ" | "ب") => (sec === "أ" ? state.settings.sectionA : state.settings.sectionB);
+
+/* ---------- outbound sync (throttled per student) ---------- */
+const lastSent: Record<string, number> = {};
+const timers: Record<string, ReturnType<typeof setTimeout>> = {};
+const THROTTLE = 60000;
+function sendStudent(id: string) {
+  const st = state.students.find((x) => x.id === id);
+  if (!st) return;
+  lastSent[id] = Date.now();
+  publish(TOPIC_PROGRESS, { k: "progress", s: { ...st, current: undefined } }, `p-${id}`);
+}
+function syncStudent(id: string, immediate = false) {
+  clearTimeout(timers[id]);
+  const wait = THROTTLE - (Date.now() - (lastSent[id] ?? 0));
+  if (immediate || wait <= 0) sendStudent(id);
+  else timers[id] = setTimeout(() => sendStudent(id), wait);
+}
+let rosterTimer: ReturnType<typeof setTimeout> | undefined;
+function publishRoster() {
+  clearTimeout(rosterTimer);
+  rosterTimer = setTimeout(() => {
+    publish(TOPIC_ROSTER, { k: "roster", at: Date.now(), list: state.students.map((x) => [x.id, x.name, x.section]), deleted: Object.keys(state.deleted) }, "roster");
+  }, 2500);
+}
+window.addEventListener("pagehide", () => Object.keys(timers).forEach((id) => { clearTimeout(timers[id]); sendStudent(id); }));
+
+export const actions = {
+  login(name: string, section: "أ" | "ب") {
+    const n = name.trim();
+    let st = state.students.find((s) => s.name.trim() === n && s.section === section);
+    if (!st) { st = newStudent(n, section); set((s) => ({ students: [...s.students, st!] })); }
+    const id = st.id;
+    actions.updateStudent(id, (x) => {
+      const fresh = !x.startedAt;
+      return fresh
+        ? { attempts: x.attempts + 1, results: {}, current: 0, startedAt: Date.now(), finishedAt: undefined, lastActivity: Date.now() }
+        : { lastActivity: Date.now() };
+    });
+    set({ currentId: id });
+    syncStudent(id, true);
+    return id;
+  },
+  newJourney(id: string) {
+    actions.updateStudent(id, (x) => ({ attempts: x.attempts + 1, results: {}, final: undefined, current: 0, startedAt: Date.now(), finishedAt: undefined, lastActivity: Date.now() }));
+    syncStudent(id, true);
+  },
+  logout() { set({ currentId: null }); },
+  updateStudent(id: string, fn: (s: Student) => Partial<Student>) {
+    set((s) => ({ students: s.students.map((x) => (x.id === id ? { ...x, ...fn(x) } : x)) }));
+  },
+  recordAttempt(id: string, stationId: number) {
+    actions.updateStudent(id, (x) => {
+      const r = x.results[stationId] ?? { points: 0, correct: 0, total: 0, attempts: 0, done: false, at: 0 };
+      return { results: { ...x.results, [stationId]: { ...r, attempts: r.attempts + 1, at: Date.now() } }, lastActivity: Date.now() };
+    });
+  },
+  completeStation(id: string, stationId: number, points: number, correct: number, total: number) {
+    actions.updateStudent(id, (x) => {
+      const r = x.results[stationId] ?? { points: 0, correct: 0, total: 0, attempts: 1, done: false, at: 0 };
+      const idx = STATIONS.findIndex((s) => s.id === stationId);
+      const results = { ...x.results, [stationId]: { ...r, attempts: Math.max(1, r.attempts), points, correct, total, done: true, at: Date.now() } };
+      const allDone = STATIONS.every((s) => results[s.id]?.done);
+      return {
+        results,
+        current: idx >= 0 ? x.current : x.current,
+        finishedAt: allDone ? x.finishedAt ?? Date.now() : x.finishedAt,
+        lastActivity: Date.now(),
+      };
+    });
+    const st = state.students.find((x) => x.id === id);
+    syncStudent(id, isFinished(st));
+  },
+  saveFinal(id: string, score: number, total: number, answers: number[]) {
+    actions.updateStudent(id, () => ({ final: { score, total, at: Date.now(), answers }, lastActivity: Date.now() }));
+    syncStudent(id, true);
+  },
+  goTo(id: string, idx: number) { actions.updateStudent(id, () => ({ current: idx })); },
+  addStudent(name: string, section: "أ" | "ب") { set((s) => ({ students: [...s.students, newStudent(name, section)] })); publishRoster(); },
+  editStudent(id: string, name: string, section: "أ" | "ب") { actions.updateStudent(id, () => ({ name, section, lastActivity: Date.now() })); publishRoster(); },
+  resetStudent(id: string) { actions.updateStudent(id, () => ({ results: {}, final: undefined, current: 0, startedAt: undefined, finishedAt: undefined, lastActivity: Date.now() })); },
+  deleteStudent(id: string) { set((s) => ({ students: s.students.filter((x) => x.id !== id), deleted: { ...s.deleted, [id]: Date.now() }, currentId: s.currentId === id ? null : s.currentId })); publishRoster(); },
+  publishRoster() { publishRoster(); },
+  saveSettings(p: Partial<Settings>) { set((s) => ({ settings: { ...s.settings, ...p } })); },
+  toggleMute() { set((s) => ({ muted: !s.muted })); },
+  setTeacher(v: boolean) { set({ teacherAuthed: v }); },
+  createCompetition(c: Omit<Competition, "code" | "createdAt" | "plays">) {
+    const code = encodeComp(c);
+    const cfg = decodeComp(code)!;
+    const comp: Competition = { ...c, count: cfg.count, time: cfg.time, code, createdAt: Date.now(), plays: [] };
+    set((s) => ({ competitions: [comp, ...s.competitions].slice(0, 20) }));
+    publish(TOPIC_COMP, { k: "comp", code, name: comp.name, at: comp.createdAt });
+    return comp;
+  },
+  /** student device → teacher */
+  sendPlay(code: string, p: Play) { publish(TOPIC_COMP, { k: "play", code, p }, `pl-${code}-${p.pid}-${p.done ? 1 : 0}`); },
+  mergePlay(code: string, p: Play) {
+    set((s) => {
+      let comps = s.competitions;
+      if (!comps.some((c) => c.code === code)) {
+        const cfg = decodeComp(code);
+        if (!cfg) return {};
+        comps = [{ code, name: "مسابقة حج بيت الله الحرام", mode: cfg.mode, section: cfg.section, count: cfg.count, time: cfg.time, createdAt: p.at, plays: [] }, ...comps];
+      }
+      return {
+        competitions: comps.map((c) => {
+          if (c.code !== code) return c;
+          const old = c.plays.find((x) => x.pid === p.pid);
+          if (old && (old.done && !p.done || old.at > p.at)) return c;
+          return { ...c, plays: [...c.plays.filter((x) => x.pid !== p.pid), p] };
+        }),
+      };
+    });
+  },
+  setSync(v: SyncStatus) { if (state.sync !== v) set({ sync: v, lastSync: v === "live" ? Date.now() : state.lastSync }); },
+  /** apply a message received from the network */
+  handleRemote(m: RemoteMsg) {
+    if (m.k === "progress" && m.s) {
+      const r = m.s as Student;
+      if (!r.id || !r.name) return;
+      if (state.deleted[r.id] && state.deleted[r.id] >= (r.lastActivity ?? 0)) return;
+      set((s) => {
+        const byId = s.students.find((x) => x.id === r.id);
+        const byName = byId ?? s.students.find((x) => x.name.trim() === r.name.trim() && x.section === r.section && !x.startedAt);
+        if (!byName) return { students: [...s.students, { ...r, current: 0 }] };
+        if ((byName.lastActivity ?? 0) > (r.lastActivity ?? 0)) return {};
+        return { students: s.students.map((x) => (x.id === byName.id ? { ...x, ...r, final: r.final, id: x.id, current: x.current } : x)) };
+      });
+    } else if (m.k === "play" && typeof m.code === "string" && m.p) {
+      actions.mergePlay(m.code, m.p as Play);
+    } else if (m.k === "comp" && typeof m.code === "string") {
+      if (state.competitions.some((c) => c.code === m.code)) return;
+      const cfg = decodeComp(m.code);
+      if (cfg) set((s) => ({ competitions: [{ code: m.code as string, name: String(m.name ?? "مسابقة"), mode: cfg.mode, section: cfg.section, count: cfg.count, time: cfg.time, createdAt: Number(m.at) || Date.now(), plays: [] }, ...s.competitions].slice(0, 30) }));
+    } else if (m.k === "roster" && Array.isArray(m.list)) {
+      // student devices: learn class list from teacher
+      const del = (m.deleted as string[] | undefined) ?? [];
+      set((s) => {
+        const ids = new Set(s.students.map((x) => x.id));
+        const add = (m.list as [string, string, "أ" | "ب"][]).filter(([id]) => !ids.has(id)).map(([id, n, sec]) => newStudent(n, sec, id));
+        const list = (m.list as [string, string, "أ" | "ب"][]);
+        const students = [...s.students, ...add]
+          .filter((x) => !del.includes(x.id) || x.id === s.currentId)
+          .map((x) => { const e = list.find((l) => l[0] === x.id); return e && !x.startedAt ? { ...x, name: e[1], section: e[2] } : x; });
+        return { students };
+      });
+    }
+  },
+  touch() { set({}); },
+  reload() { const authed = state.teacherAuthed; const sync = state.sync; state = { ...load(), teacherAuthed: authed, sync }; listeners.forEach((l) => l()); },
+};
+
+/* ---------- custom audio storage (separate key) ---------- */
+export function getAudioMap(): Record<string, string> {
+  try { return JSON.parse(localStorage.getItem(AUDIO_KEY) || "{}"); } catch { return {}; }
+}
+export function setAudio(key: string, dataUrl: string | null): boolean {
+  const m = getAudioMap();
+  if (dataUrl) m[key] = dataUrl; else delete m[key];
+  try { localStorage.setItem(AUDIO_KEY, JSON.stringify(m)); return true; } catch { return false; }
+}
