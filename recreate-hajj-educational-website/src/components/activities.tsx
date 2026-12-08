@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import type { Station } from "../data";
 import { sfx, speak } from "../sound";
+import { shuffleQ } from "../utils/shuffle";
 
 export type DoneFn = (points: number, correct: number, total: number) => void;
 type P<K extends Station["kind"]> = { st: Extract<Station, { kind: K }>; onDone: DoneFn; onAttempt: () => void };
@@ -32,11 +33,12 @@ function shuffle<T>(a: T[], avoidSame = true): T[] {
 /* ======================= MCQ ======================= */
 export function MCQActivity({ st, onDone, onAttempt }: P<"mcq">) {
   const per = st.points / st.questions.length;
+  const [questions] = useState(() => st.questions.map((q) => shuffleQ(q)));
   const [state, setState] = useState(() => st.questions.map(() => ({ picked: -1, wrongs: [] as number[], solved: false, firstOk: false })));
   const pick = (qi: number, oi: number) => {
     const s = state[qi];
     if (s.solved || s.wrongs.includes(oi)) return;
-    const ok = oi === st.questions[qi].correct;
+    const ok = oi === questions[qi].correct;
     ok ? sfx.correct() : sfx.wrong();
     if (!ok) onAttempt();
     const next = state.map((x, i) => (i === qi ? { picked: oi, wrongs: ok ? x.wrongs : [...x.wrongs, oi], solved: ok, firstOk: ok && x.wrongs.length === 0 } : x));
@@ -54,7 +56,7 @@ export function MCQActivity({ st, onDone, onAttempt }: P<"mcq">) {
           {st.intro}
         </div>
       )}
-      {st.questions.map((q, qi) => (
+      {questions.map((q, qi) => (
         <div key={qi} className="rounded-2xl border-2 border-emerald-100 bg-white p-5">
           <div className="mb-4 flex items-start justify-between gap-3">
             <h3 className="text-lg font-black text-r-deep sm:text-xl">{st.questions.length > 1 && <span className="ml-2 inline-grid h-8 w-8 place-items-center rounded-full bg-r-green text-base text-white">{qi + 1}</span>}{q.q}</h3>
@@ -154,7 +156,7 @@ export function OrderActivity({ st, onDone, onAttempt }: P<"order">) {
 /* ======================= FILL BLANKS ======================= */
 export function FillActivity({ st, onDone, onAttempt }: P<"fill">) {
   const blanks = useMemo(() => st.segments.flat().filter((x): x is { blank: number; answer: string } => typeof x !== "string"), [st]);
-  const [words] = useState(() => shuffle(st.words, false));
+  const [words] = useState(() => shuffle(st.words, true));
   const [fill, setFill] = useState<(string | null)[]>(() => blanks.map(() => null));
   const [active, setActive] = useState<number | null>(null);
   const [checked, setChecked] = useState<boolean[] | null>(null);

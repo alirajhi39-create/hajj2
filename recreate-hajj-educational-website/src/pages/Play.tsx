@@ -6,6 +6,7 @@ import { useStore, actions, sectionLabel, type Play as PlayT } from "../store";
 import { decodeComp, seededShuffle, joinUrl, openChannel, compTopic, sendRace, RACE_COUNTDOWN, RACE_REVEAL, type CompCfg, type ChanMsg, type SyncStatus } from "../sync";
 import { sfx } from "../sound";
 import { PrintSheet, StatBox, th, td } from "../components/PrintSheet";
+import { shuffleQ, seededRng } from "../utils/shuffle";
 
 /* ======================= shared helpers ======================= */
 type Q = { q: string; options: string[]; correct: number };
@@ -20,28 +21,35 @@ export function buildPool(): Q[] {
 const modeLabel = (cfg: { mode: string }) => (cfg.mode === "pvp" ? "طالب ضد طالب" : "منافسة شعبة كاملة");
 const pidKey = "hajj-player-id";
 const myPid = () => { let p = localStorage.getItem(pidKey); if (!p) { p = Math.random().toString(36).slice(2, 10); localStorage.setItem(pidKey, p); } return p; };
-const raceQuestions = (cfg: CompCfg, round: number) => seededShuffle(buildPool(), cfg.seed + round * 7919).slice(0, cfg.count);
-const raceEnd = (start: number, cfg: CompCfg) => start + (RACE_COUNTDOWN + cfg.count * (cfg.time + RACE_REVEAL)) * 1000;
-
-type Clock = { phase: "countdown" | "answer" | "reveal" | "over"; q: number; left: number; count: number };
-function useRaceClock(start: number | null, cfg: CompCfg): Clock | null {
+const raceQuestions = (cfg: CompCfg, round: number) => {
+  const rnd = seededRng(cfg.seed * 31 + round * 104729);
+  return seededShuffle(buildPool(), cfg.seed + round * 7919).slice(0, cfg.count).map((q) => shuffleQ(q, rnd));
+};
+function useNow(active: boolean) {
   const [now, setNow] = useState(Date.now());
-  useEffect(() => { if (!start) return; const t = setInterval(() => setNow(Date.now()), 200); return () => clearInterval(t); }, [start]);
-  if (!start) return null;
-  const el = (now - start) / 1000 - RACE_COUNTDOWN;
-  if (el < 0) return { phase: "countdown", q: 0, left: cfg.time, count: Math.ceil(-el) };
-  const slot = cfg.time + RACE_REVEAL;
-  const q = Math.floor(el / slot);
-  if (q >= cfg.count) return { phase: "over", q: cfg.count - 1, left: 0, count: 0 };
-  const within = el - q * slot;
-  return within < cfg.time ? { phase: "answer", q, left: Math.ceil(cfg.time - within), count: 0 } : { phase: "reveal", q, left: 0, count: 0 };
+  useEffect(() => { if (!active) return; const t = setInterval(() => setNow(Date.now()), 200); return () => clearInterval(t); }, [active]);
+  return now;
+}
+type Clock = { phase: "countdown" | "answer" | "reveal" | "over"; q: number; left: number; count: number };
+function clockOf(s: RaceState, cfg: CompCfg, now: number): Clock | null {
+  if (s.phase !== "running" || !s.start) return null;
+  if (s.ended) return { phase: "over", q: cfg.count - 1, left: 0, count: 0 };
+  if (s.qi < 0) return { phase: "countdown", q: 0, left: cfg.time, count: Math.max(1, Math.ceil(RACE_COUNTDOWN - (now - s.start) / 1000)) };
+  if (s.revealed) return { phase: "reveal", q: s.qi, left: 0, count: 0 };
+  return { phase: "answer", q: s.qi, left: Math.max(0, Math.ceil(cfg.time - (now - (s.qStart ?? now)) / 1000)), count: 0 };
 }
 
 /* ======================= race channel state ======================= */
 type BoardRow = [string, string, number, number]; // pid, name, score, correct
 type Board = { top: BoardRow[]; dnf: [string, string][]; total: number };
-type RaceState = { name?: string; round: number; phase: "lobby" | "running" | "results"; start: number | null; startLive: boolean; plays: Record<string, PlayT>; board: Board | null };
-const init: RaceState = { round: 1, phase: "lobby", start: null, startLive: false, plays: {}, board: null };
+type RaceState = {
+  name?: string; round: number; phase: "lobby" | "running" | "results"; start: number | null; startLive: boolean;
+  plays: Record<string, PlayT>; board: Board | null;
+  qi: number; qStart: number | null; revealed: boolean; revealAt: number | null; ended: boolean; endAt: number | null;
+  answered: Record<string, string[]>; // "round:qi" -> pids
+};
+const fresh = { qi: -1, qStart: null, revealed: false, revealAt: null, ended: false, endAt: null };
+const init: RaceState = { round: 1, phase: "lobby", start: null, startLive: false, plays: {}, board: null, answered: {}, ...fresh };
 
 function reducer(s: RaceState, m: ChanMsg): RaceState {
   switch (m.k) {
@@ -51,9 +59,17 @@ function reducer(s: RaceState, m: ChanMsg): RaceState {
       if (old && ((old.done && !p.done) || old.at > p.at)) return s;
       return { ...s, plays: { ...s.plays, [key]: p } };
     }
-    case "start": return { ...s, round: Number(m.round) || 1, phase: "running", start: m._live ? Date.now() : m._t, startLive: m._live, board: null };
+    case "start": return { ...s, ...fresh, round: Number(m.round) || 1, phase: "running", start: m._live ? Date.now() : m._t, startLive: m._live, board: null };
+    case "q": return Number(m.round) === s.round && s.phase === "running" && Number(m.i) > s.qi ? { ...s, qi: Number(m.i), qStart: m._live ? Date.now() : m._t, revealed: false, revealAt: null } : s;
+    case "ans": {
+      if (Number(m.round) !== s.round) return s;
+      const key = `${s.round}:${m.i}`; const list = s.answered[key] ?? [];
+      return list.includes(String(m.pid)) ? s : { ...s, answered: { ...s.answered, [key]: [...list, String(m.pid)] } };
+    }
+    case "reveal": return Number(m.round) === s.round && Number(m.i) === s.qi && !s.revealed ? { ...s, revealed: true, revealAt: m._live ? Date.now() : m._t } : s;
+    case "end": return Number(m.round) === s.round && s.phase === "running" ? { ...s, ended: true, endAt: m._live ? Date.now() : m._t } : s;
     case "results": return Number(m.round) >= s.round ? { ...s, round: Number(m.round), phase: "results", board: m.board as Board } : s;
-    case "lobby": return Number(m.round) >= s.round ? { ...s, round: Number(m.round), phase: "lobby", start: null, startLive: false, board: null } : s;
+    case "lobby": return Number(m.round) >= s.round ? { ...s, ...fresh, round: Number(m.round), phase: "lobby", start: null, startLive: false, board: null } : s;
     default: return s;
   }
 }
@@ -190,7 +206,8 @@ export default function Play() {
 function StudentRace({ code, cfg, name, onLeave }: { code: string; cfg: CompCfg; name: string; onLeave: () => void }) {
   const pid = useMemo(myPid, []);
   const { state, status, roundPlays } = useRace(code);
-  const clock = useRaceClock(state.phase === "running" && state.startLive ? state.start : null, cfg);
+  const now = useNow(state.phase === "running");
+  const clock = state.startLive ? clockOf(state, cfg, now) : null;
   const qs = useMemo(() => raceQuestions(cfg, state.round), [cfg, state.round]);
   const [answers, setAnswers] = useState<Record<number, { oi: number; left: number }>>({});
   const joinedRounds = useRef(new Set<number>());
@@ -218,8 +235,9 @@ function StudentRace({ code, cfg, name, onLeave }: { code: string; cfg: CompCfg;
   useEffect(() => { if (state.phase === "results") sfx.win(); }, [state.phase]);
 
   const pick = (oi: number) => {
-    if (!clock || clock.phase !== "answer" || answers[clock.q]) return;
+    if (!clock || clock.phase !== "answer" || clock.left <= 0 || answers[clock.q]) return;
     setAnswers((a) => ({ ...a, [clock.q]: { oi, left: clock.left } }));
+    sendRace(code, { k: "ans", round: state.round, i: clock.q, pid });
     oi === qs[clock.q].correct ? sfx.correct() : sfx.wrong();
   };
   const myScore = qs.reduce((s, q, i) => (answers[i] && answers[i].oi === q.correct && (clock?.phase === "over" || (clock && (i < clock.q || clock.phase === "reveal"))) ? s + 10 + answers[i].left : s), 0);
@@ -271,8 +289,8 @@ function StudentRace({ code, cfg, name, onLeave }: { code: string; cfg: CompCfg;
           ) : (
             <>
               <div className="mb-3 text-left"><span className="chip border-r-gold/60 text-r-gold-dark">⭐ {myScore}</span></div>
-              <QuestionCard q={qs[clock.q]} clock={clock} cfg={cfg} index={clock.q} picked={answers[clock.q]?.oi} onPick={pick} />
-              {clock.phase === "answer" && answers[clock.q] && <p className="mt-4 text-center font-black text-r-green">✓ تم تسجيل إجابتك — بانتظار انتهاء الوقت للجميع</p>}
+              <QuestionCard q={qs[clock.q]} clock={clock} cfg={cfg} index={clock.q} picked={answers[clock.q]?.oi} onPick={clock.left > 0 ? pick : undefined} />
+              {clock.phase === "answer" && (answers[clock.q] || clock.left <= 0) && <p className="mt-4 text-center font-black text-r-green">{answers[clock.q] ? "✓ تم تسجيل إجابتك" : "⏰ انتهى الوقت"} — بانتظار بقية الطلاب ({(state.answered[`${state.round}:${clock.q}`] ?? []).length}/{roundPlays.length})</p>}
               {clock.phase === "reveal" && <p className={`mt-4 text-center text-lg font-black ${answers[clock.q]?.oi === qs[clock.q].correct ? "text-emerald-700" : "text-rose-600"}`}>{answers[clock.q] ? (answers[clock.q].oi === qs[clock.q].correct ? `🎉 إجابة صحيحة! +${10 + answers[clock.q].left}` : "❌ إجابة غير صحيحة") : "⏰ انتهى الوقت!"}</p>}
             </>
           )
@@ -300,7 +318,10 @@ export function CompetitionScreen({ code }: { code: string }) {
   const comp = comps.find((c) => c.code === code);
   const cfg = decodeComp(code);
   const { state, status, roundPlays } = useRace(cfg ? code : null);
-  const clock = useRaceClock(state.phase === "running" ? state.start : null, cfg ?? { mode: "pvp", section: "أ", count: 1, time: 10, seed: 0 });
+  const now = useNow(state.phase === "running");
+  const clock = cfg ? clockOf(state, cfg, now) : null;
+  const sent = useRef(new Set<string>());
+  const once = (key: string, msg: Record<string, unknown> & { k: string }) => { if (sent.current.has(key)) return; sent.current.add(key); sendRace(code, msg); };
   const qs = useMemo(() => (cfg ? raceQuestions(cfg, state.round) : []), [code, state.round]); // eslint-disable-line
   const [qr, setQr] = useState("");
   const [report, setReport] = useState(false);
@@ -320,15 +341,24 @@ export function CompetitionScreen({ code }: { code: string }) {
     published.current.add(state.round);
     sendRace(code, { k: "results", round: state.round, board: computeBoard(roundPlays, cfg.count) });
   };
+  // race driver: the teacher screen moves everyone to the next question
+  const answeredNow = state.qi >= 0 ? (state.answered[`${state.round}:${state.qi}`] ?? []) : [];
+  const allAnswered = roundPlays.length > 0 && roundPlays.every((p) => answeredNow.includes(p.pid));
   useEffect(() => {
     if (state.phase !== "running" || !state.start || !cfg) return;
-    const t = setInterval(() => {
-      const end = raceEnd(state.start!, cfg);
+    const r = state.round; const t = Date.now();
+    if (state.ended) {
       const all = roundPlays.length > 0 && roundPlays.every((p) => p.done);
-      if ((Date.now() >= end && all) || Date.now() >= end + 8000) announce();
-    }, 1000);
-    return () => clearInterval(t);
-  }, [state.phase, state.start, doneCount, roundPlays.length]); // eslint-disable-line
+      if (all || t >= (state.endAt ?? t) + 8000) announce();
+    } else if (state.qi < 0) {
+      if (t >= state.start + RACE_COUNTDOWN * 1000) once(`${r}:q:0`, { k: "q", round: r, i: 0 });
+    } else if (!state.revealed) {
+      if (allAnswered || t >= (state.qStart ?? t) + cfg.time * 1000 + 800) once(`${r}:rv:${state.qi}`, { k: "reveal", round: r, i: state.qi });
+    } else if (t >= (state.revealAt ?? t) + RACE_REVEAL * 1000) {
+      if (state.qi + 1 < cfg.count) once(`${r}:q:${state.qi + 1}`, { k: "q", round: r, i: state.qi + 1 });
+      else once(`${r}:end`, { k: "end", round: r });
+    }
+  }, [now, allAnswered, doneCount]); // eslint-disable-line
 
   if (!cfg) return <div className="card p-8 text-center font-black text-rose-600">رمز المسابقة غير صالح. <button className="btn-ghost mr-2" onClick={() => nav("/teacher")}>رجوع</button></div>;
 
@@ -374,11 +404,19 @@ export function CompetitionScreen({ code }: { code: string }) {
           ) : clock.phase === "over" ? (
             <div className="py-8 text-center">
               <div className="text-6xl">🏁</div>
-              <h2 className="mt-2 text-2xl font-black text-r-deep">انتهى الوقت — جارٍ جمع الإجابات ({doneCount}/{roundPlays.length})</h2>
+              <h2 className="mt-2 text-2xl font-black text-r-deep">انتهت الأسئلة — جارٍ جمع النتائج ({doneCount}/{roundPlays.length})</h2>
               <p className="font-bold text-slate-500">تظهر النتائج تلقائياً عند وصول إجابات جميع الطلاب</p>
             </div>
           ) : (
-            <QuestionCard q={qs[clock.q]} clock={clock} cfg={cfg} index={clock.q} />
+            <>
+              <QuestionCard q={qs[clock.q]} clock={clock} cfg={cfg} index={clock.q} />
+              <div className="mt-4 text-center">
+                <span className={`inline-block rounded-full px-4 py-2 font-black ${allAnswered ? "bg-emerald-100 text-emerald-800" : "bg-r-mint text-r-deep"}`}>
+                  {clock.phase === "reveal" ? (clock.q + 1 < cfg.count ? "⏭ ينتقل الجميع للسؤال التالي..." : "🏁 السؤال الأخير...") : `✍️ أجاب ${answeredNow.length} من ${roundPlays.length}${allAnswered ? " — أجاب الجميع ✓" : ""}`}
+                </span>
+                {clock.phase === "answer" && <button className="btn-ghost mr-2 px-3 py-1.5 text-sm" onClick={() => once(`${state.round}:rv:${state.qi}`, { k: "reveal", round: state.round, i: state.qi })}>⏭ التالي الآن</button>}
+              </div>
+            </>
           )}
           <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-emerald-100 pt-4">
             <span className="font-black text-r-deep">👥 المتسابقون: {roundPlays.length} • أنهى: {doneCount}</span>
