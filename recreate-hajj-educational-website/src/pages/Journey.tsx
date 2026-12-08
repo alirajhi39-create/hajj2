@@ -73,7 +73,7 @@ export default function Journey() {
     setCelebrate(null);
     const fresh = students.find((x) => x.id === st.id);
     const allDone = doneCount(fresh) >= STATIONS.length;
-    if (allDone && (idx === STATIONS.length - 1 || !fresh)) { nav("/certificate"); return; }
+    if (allDone && (idx === STATIONS.length - 1 || !fresh)) { nav(fresh?.final ? "/certificate" : "/final"); return; }
     if (allDone) { actions.goTo(st.id, idx + 1); return; }
     const nxt = idx + 1 < STATIONS.length && !fresh?.results[STATIONS[idx + 1].id]?.done ? idx + 1 : firstUndone(fresh!);
     actions.goTo(st.id, Math.min(nxt, STATIONS.length - 1));
@@ -106,7 +106,7 @@ export default function Journey() {
               <h3 className="mt-3 text-3xl font-black text-r-deep">أحسنت يا {st.name}!</h3>
               <p className="mt-2 text-xl font-bold text-slate-600">أتممت المحطة {station.id} وحصلت على <span className="text-r-gold-dark">{celebrate.pts}</span> من {station.points} نقاط ⭐</p>
               <div className="mt-2 flex justify-center gap-1 text-3xl">{Array.from({ length: 3 }, (_, i) => <span key={i} className={i < Math.ceil((celebrate.pts / station.points) * 3) ? "" : "opacity-20 grayscale"}>⭐</span>)}</div>
-              <button className="btn-gold mt-6 px-10 py-4 text-xl" onClick={next}>{idx === STATIONS.length - 1 ? "🎓 استلم شهادتك" : "المحطة التالية ←"}</button>
+              <button className="btn-gold mt-6 px-10 py-4 text-xl" onClick={next}>{idx === STATIONS.length - 1 ? "📝 التقويم الختامي ثم الشهادة" : "المحطة التالية ←"}</button>
             </div>
           ) : (
             <div key={`${station.id}-${st.attempts}`}>

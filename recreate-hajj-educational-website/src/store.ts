@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { STATIONS, LESSON } from "./data";
-import { publish, TOPIC_PROGRESS, TOPIC_ROSTER, TOPIC_COMP, encodeComp, decodeComp, type RemoteMsg, type SyncStatus } from "./sync";
+import { publish, TOPIC_PROGRESS, TOPIC_ROSTER, TOPIC_COMP, encodeComp, decodeComp, sendRace, type RemoteMsg, type SyncStatus } from "./sync";
 
 export type StationResult = { points: number; correct: number; total: number; attempts: number; done: boolean; at: number };
 export type Student = {
@@ -13,6 +13,7 @@ export type Student = {
   startedAt?: number;
   finishedAt?: number;
   lastActivity?: number;
+  final?: { score: number; total: number; at: number; answers: number[] };
 };
 export type Settings = {
   school: string; grade: string; subject: string; teacher: string;
@@ -25,7 +26,7 @@ export type Competition = {
   count: number; time: number; createdAt: number;
   plays: Play[];
 };
-export type Play = { pid: string; name: string; group: number; score: number; correct: number; total: number; done: boolean; at: number };
+export type Play = { pid: string; round?: number; name: string; group: number; score: number; correct: number; total: number; done: boolean; at: number };
 type State = {
   students: Student[];
   settings: Settings;
@@ -138,7 +139,7 @@ export const actions = {
     return id;
   },
   newJourney(id: string) {
-    actions.updateStudent(id, (x) => ({ attempts: x.attempts + 1, results: {}, current: 0, startedAt: Date.now(), finishedAt: undefined, lastActivity: Date.now() }));
+    actions.updateStudent(id, (x) => ({ attempts: x.attempts + 1, results: {}, final: undefined, current: 0, startedAt: Date.now(), finishedAt: undefined, lastActivity: Date.now() }));
     syncStudent(id, true);
   },
   logout() { set({ currentId: null }); },
@@ -167,10 +168,14 @@ export const actions = {
     const st = state.students.find((x) => x.id === id);
     syncStudent(id, isFinished(st));
   },
+  saveFinal(id: string, score: number, total: number, answers: number[]) {
+    actions.updateStudent(id, () => ({ final: { score, total, at: Date.now(), answers }, lastActivity: Date.now() }));
+    syncStudent(id, true);
+  },
   goTo(id: string, idx: number) { actions.updateStudent(id, () => ({ current: idx })); },
   addStudent(name: string, section: "أ" | "ب") { set((s) => ({ students: [...s.students, newStudent(name, section)] })); publishRoster(); },
   editStudent(id: string, name: string, section: "أ" | "ب") { actions.updateStudent(id, () => ({ name, section, lastActivity: Date.now() })); publishRoster(); },
-  resetStudent(id: string) { actions.updateStudent(id, () => ({ results: {}, current: 0, startedAt: undefined, finishedAt: undefined, lastActivity: Date.now() })); },
+  resetStudent(id: string) { actions.updateStudent(id, () => ({ results: {}, final: undefined, current: 0, startedAt: undefined, finishedAt: undefined, lastActivity: Date.now() })); },
   deleteStudent(id: string) { set((s) => ({ students: s.students.filter((x) => x.id !== id), deleted: { ...s.deleted, [id]: Date.now() }, currentId: s.currentId === id ? null : s.currentId })); publishRoster(); },
   publishRoster() { publishRoster(); },
   saveSettings(p: Partial<Settings>) { set((s) => ({ settings: { ...s.settings, ...p } })); },
@@ -182,10 +187,11 @@ export const actions = {
     const comp: Competition = { ...c, count: cfg.count, time: cfg.time, code, createdAt: Date.now(), plays: [] };
     set((s) => ({ competitions: [comp, ...s.competitions].slice(0, 20) }));
     publish(TOPIC_COMP, { k: "comp", code, name: comp.name, at: comp.createdAt });
+    sendRace(code, { k: "info", name: comp.name });
     return comp;
   },
   /** student device → teacher */
-  sendPlay(code: string, p: Play) { publish(TOPIC_COMP, { k: "play", code, p }, `pl-${code}-${p.pid}-${p.done ? 1 : 0}`); },
+  sendPlay(code: string, p: Play) { sendRace(code, { k: "play", code, p }); },
   mergePlay(code: string, p: Play) {
     set((s) => {
       let comps = s.competitions;
@@ -198,7 +204,7 @@ export const actions = {
         competitions: comps.map((c) => {
           if (c.code !== code) return c;
           const old = c.plays.find((x) => x.pid === p.pid);
-          if (old && (old.done && !p.done || old.at > p.at)) return c;
+          if (old && ((old.round ?? 0) > (p.round ?? 0) || ((old.round ?? 0) === (p.round ?? 0) && ((old.done && !p.done) || old.at > p.at)))) return c;
           return { ...c, plays: [...c.plays.filter((x) => x.pid !== p.pid), p] };
         }),
       };
@@ -216,7 +222,7 @@ export const actions = {
         const byName = byId ?? s.students.find((x) => x.name.trim() === r.name.trim() && x.section === r.section && !x.startedAt);
         if (!byName) return { students: [...s.students, { ...r, current: 0 }] };
         if ((byName.lastActivity ?? 0) > (r.lastActivity ?? 0)) return {};
-        return { students: s.students.map((x) => (x.id === byName.id ? { ...x, ...r, id: x.id, current: x.current } : x)) };
+        return { students: s.students.map((x) => (x.id === byName.id ? { ...x, ...r, final: r.final, id: x.id, current: x.current } : x)) };
       });
     } else if (m.k === "play" && typeof m.code === "string" && m.p) {
       actions.mergePlay(m.code, m.p as Play);

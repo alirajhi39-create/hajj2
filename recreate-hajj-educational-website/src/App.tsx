@@ -6,6 +6,7 @@ import Home from "./pages/Home";
 import StudentLogin from "./pages/StudentLogin";
 import Journey from "./pages/Journey";
 import Certificate from "./pages/Certificate";
+import FinalQuiz from "./pages/FinalQuiz";
 import Teacher from "./pages/Teacher";
 import Play, { CompetitionScreen } from "./pages/Play";
 
@@ -25,6 +26,7 @@ export default function App() {
   if (route.startsWith("/student")) page = <StudentLogin />;
   else if (route.startsWith("/journey")) page = <Journey />;
   else if (route.startsWith("/certificate")) page = <Certificate />;
+  else if (route.startsWith("/final")) page = <FinalQuiz />;
   else if (route.startsWith("/teacher")) page = <Teacher />;
   else if (route.startsWith("/play")) page = <Play />;
   else if (route.startsWith("/comp/")) page = <CompetitionScreen key={route} code={route.split("/")[2].split("?")[0]} />;

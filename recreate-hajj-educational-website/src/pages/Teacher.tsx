@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { nav, Modal, fmtTime, fmtDate } from "../components/common";
-import { STATIONS, STRATEGIES, TOTAL_POINTS, LESSON } from "../data";
+import { STATIONS, STRATEGIES, TOTAL_POINTS, LESSON, FINAL_QUIZ } from "../data";
+import { PrintSheet, StatBox, th, td } from "../components/PrintSheet";
 import { useStore, actions, totalPoints, doneCount, progressPct, isFinished, sectionLabel, getAudioMap, setAudio, type Student, type Settings } from "../store";
 import { sfx, speak } from "../sound";
 import { pull, TOPIC_PROGRESS, TOPIC_COMP, COUNTS, TIMES } from "../sync";
@@ -209,8 +210,8 @@ function SettingsPanel() {
 function StudentReport({ st }: { st: Student }) {
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        {[["الشعبة", sectionLabel(st.section)], ["النقاط", `${totalPoints(st)} / ${TOTAL_POINTS}`], ["التقدم", `${progressPct(st)}%`], ["الوقت", fmtTime((st.finishedAt ?? st.lastActivity ?? 0) - (st.startedAt ?? 0))]].map(([l, v]) => (
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+        {[["الشعبة", sectionLabel(st.section)], ["النقاط", `${totalPoints(st)} / ${TOTAL_POINTS}`], ["التقدم", `${progressPct(st)}%`], ["التقويم الختامي", st.final ? `${st.final.score} / ${st.final.total}` : "—"], ["الوقت", st.startedAt ? fmtTime((st.finishedAt ?? st.lastActivity ?? 0) - st.startedAt) : "—"]].map(([l, v]) => (
           <div key={l} className="rounded-2xl bg-r-mint p-3 text-center"><p className="text-xs font-bold text-slate-500">{l}</p><p className="font-black text-r-deep">{v}</p></div>
         ))}
       </div>
@@ -224,37 +225,98 @@ function StudentReport({ st }: { st: Student }) {
           </tbody>
         </table>
       </div>
+      {st.final && (
+        <div className="overflow-x-auto">
+          <p className="mb-2 font-black text-r-deep">📝 إجابات التقويم الختامي</p>
+          <table className="w-full text-sm">
+            <tbody>{FINAL_QUIZ.map((q, qi) => { const a = st.final!.answers?.[qi]; return (
+              <tr key={qi} className="border-b border-emerald-50 font-bold"><td className="p-2">{qi + 1}. {q.q}</td><td className="p-2">{a != null && a >= 0 ? q.options[a] : "—"}</td><td className="p-2 text-center">{a === q.correct ? "✅" : "❌"}</td></tr>
+            ); })}</tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
 
-/* ======================= PRINT OVERLAY ======================= */
-function PrintOverlay({ mode, students, settings, onClose }: { mode: "certs" | "results"; students: Student[]; settings: Settings; onClose: () => void }) {
-  const list = mode === "certs" ? students.filter(isFinished) : students;
+/* ======================= PRINT: CERTIFICATES ======================= */
+function PrintOverlay({ students, settings, onClose }: { students: Student[]; settings: Settings; onClose: () => void }) {
+  const list = students.filter(isFinished);
   return createPortal(
     <div className="print-overlay fixed inset-0 z-[100] overflow-y-auto bg-white p-4" dir="rtl">
       <div className="no-print sticky top-0 z-10 mb-4 flex flex-wrap gap-3 rounded-2xl bg-r-mint p-3">
         <button className="btn-gold" onClick={() => window.print()}>🖨️ طباعة / حفظ PDF</button>
         <button className="btn-ghost" onClick={onClose}>✕ إغلاق</button>
-        <span className="self-center font-bold text-r-deep">{mode === "certs" ? `${list.length} شهادة للطلاب المكتملين` : "تقرير نتائج الطلاب"}</span>
+        <span className="self-center font-bold text-r-deep">{list.length} شهادة للطلاب المكتملين</span>
       </div>
-      {mode === "certs" ? (
-        list.length ? list.map((s) => <div key={s.id} className="mb-8" style={{ pageBreakAfter: "always" }}><CertificateCard st={s} settings={settings} /></div>)
-          : <p className="p-10 text-center text-xl font-black text-slate-500">لا يوجد طلاب أتموا الرحلة بعد.</p>
-      ) : (
-        <div className="mx-auto max-w-5xl">
-          <h1 className="text-center text-2xl font-black text-r-deep">تقرير نتائج الطلاب — درس {LESSON.plainTitle}</h1>
-          <p className="mb-4 text-center font-bold text-slate-500">{settings.school} • {settings.subject} • {settings.grade} • المعلم: {settings.teacher} • {new Date().toLocaleDateString("ar-SA")}</p>
-          <table className="w-full border text-sm">
-            <thead><tr className="bg-r-green text-white">{["#", "الاسم", "الشعبة", "المحاولات", "النقاط", "التقدم", "الحالة", ...STATIONS.map((s) => `م${s.id}`)].map((h) => <th key={h} className="border p-1.5">{h}</th>)}</tr></thead>
-            <tbody>{list.map((s, i) => (
-              <tr key={s.id} className="text-center font-bold"><td className="border p-1">{i + 1}</td><td className="border p-1 text-right">{s.name}</td><td className="border p-1">{sectionLabel(s.section)}</td><td className="border p-1">{s.attempts}</td><td className="border p-1">{totalPoints(s)}</td><td className="border p-1">{progressPct(s)}%</td><td className="border p-1">{statusOf(s)[0]}</td>{STATIONS.map((st) => <td key={st.id} className="border p-1">{s.results[st.id]?.points ?? "-"}</td>)}</tr>
-            ))}</tbody>
-          </table>
-        </div>
-      )}
+      {list.length ? list.map((s) => <div key={s.id} className="mb-8" style={{ pageBreakAfter: "always" }}><CertificateCard st={s} settings={settings} /></div>)
+        : <p className="p-10 text-center text-xl font-black text-slate-500">لا يوجد طلاب أتموا الرحلة بعد.</p>}
     </div>,
     document.body,
+  );
+}
+
+/* ======================= PRINT: STUDENTS PROGRESS REPORT ======================= */
+const level = (pct: number) => (pct >= 90 ? "ممتاز" : pct >= 75 ? "جيد جداً" : pct >= 60 ? "جيد" : pct > 0 ? "يحتاج متابعة" : "—");
+function ProgressReport({ students, scope, onClose }: { students: Student[]; scope: string; onClose: () => void }) {
+  const started = students.filter((s) => s.startedAt);
+  const done = students.filter(isFinished);
+  const withFinal = students.filter((s) => s.final);
+  const avgPts = started.length ? Math.round(started.reduce((a, s) => a + totalPoints(s), 0) / started.length) : 0;
+  const avgFinal = withFinal.length ? (withFinal.reduce((a, s) => a + s.final!.score / s.final!.total, 0) / withFinal.length) * 100 : 0;
+  const sorted = [...students].sort((a, b) => totalPoints(b) - totalPoints(a));
+  return (
+    <PrintSheet title="تقرير تقدم الطلاب" subtitle={`${scope} • عدد الطلاب: ${students.length}`} onClose={onClose} landscape>
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+        <StatBox label="عدد الطلاب" value={students.length} />
+        <StatBox label="بدؤوا الرحلة" value={started.length} />
+        <StatBox label="أتموا الرحلة" value={done.length} />
+        <StatBox label="متوسط النقاط" value={`${avgPts}/${TOTAL_POINTS}`} />
+        <StatBox label="أدّوا التقويم الختامي" value={withFinal.length} />
+        <StatBox label="متوسط التقويم الختامي" value={`${Math.round(avgFinal)}%`} />
+      </div>
+      <h2 className="mb-2 mt-6 text-lg font-black text-r-deep">أولاً: نتائج الطلاب</h2>
+      <table className="w-full border-collapse text-xs">
+        <thead><tr>{["#", "الاسم", "الشعبة", "النقاط", "النسبة", "المحطات", "التقويم الختامي", "التقدير", "الحالة", "الوقت", ...STATIONS.map((s) => `م${s.id}`)].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
+        <tbody>{sorted.map((s, i) => { const pct = Math.round((totalPoints(s) / TOTAL_POINTS) * 100); return (
+          <tr key={s.id} className="font-bold even:bg-r-mint/30">
+            <td className={td}>{i + 1}</td><td className={`${td} text-right`}>{s.name}</td><td className={td}>{sectionLabel(s.section)}</td>
+            <td className={td}>{totalPoints(s)}</td><td className={td}>{pct}%</td><td className={td}>{doneCount(s)}/12</td>
+            <td className={td}>{s.final ? `${s.final.score}/${s.final.total}` : "—"}</td><td className={td}>{level(pct)}</td>
+            <td className={td}>{statusOf(s)[0]}</td><td className={td}>{s.startedAt ? fmtTime((s.finishedAt ?? s.lastActivity ?? 0) - s.startedAt) : "—"}</td>
+            {STATIONS.map((st) => <td key={st.id} className={td}>{s.results[st.id]?.done ? s.results[st.id].points : "-"}</td>)}
+          </tr>
+        ); })}
+        {!sorted.length && <tr><td colSpan={22} className={td}>لا يوجد طلاب</td></tr>}</tbody>
+      </table>
+      <h2 className="mb-2 mt-6 text-lg font-black text-r-deep">ثانياً: تحليل أداء المحطات</h2>
+      <table className="w-full border-collapse text-xs" style={{ breakInside: "avoid" }}>
+        <thead><tr>{["المحطة", "النقاط", "أنجزها", "نسبة الإنجاز", "متوسط النقاط", "المحاولات"].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
+        <tbody>{STATIONS.map((st) => {
+          const d = started.filter((s) => s.results[st.id]?.done);
+          const avg = d.length ? (d.reduce((a, s) => a + s.results[st.id].points, 0) / d.length).toFixed(1) : "—";
+          const at = students.reduce((a, s) => a + (s.results[st.id]?.attempts ?? 0), 0);
+          return <tr key={st.id} className="font-bold even:bg-r-mint/30"><td className={`${td} text-right`}>{st.icon} {st.id}. {st.title}</td><td className={td}>{st.points}</td><td className={td}>{d.length}</td><td className={td}>{started.length ? Math.round((d.length / started.length) * 100) : 0}%</td><td className={td}>{avg}</td><td className={td}>{at}</td></tr>;
+        })}</tbody>
+      </table>
+      <h2 className="mb-2 mt-6 text-lg font-black text-r-deep">ثالثاً: تحليل التقويم الختامي</h2>
+      <table className="w-full border-collapse text-xs" style={{ breakInside: "avoid" }}>
+        <thead><tr>{["السؤال", "أجاب", "إجابات صحيحة", "نسبة الصواب"].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
+        <tbody>{FINAL_QUIZ.map((q, qi) => {
+          const ok = withFinal.filter((s) => s.final!.answers?.[qi] === q.correct).length;
+          return <tr key={qi} className="font-bold even:bg-r-mint/30"><td className={`${td} text-right`}>{qi + 1}. {q.q}</td><td className={td}>{withFinal.length}</td><td className={td}>{ok}</td><td className={td}>{withFinal.length ? Math.round((ok / withFinal.length) * 100) : 0}%</td></tr>;
+        })}</tbody>
+      </table>
+    </PrintSheet>
+  );
+}
+
+/* ======================= PRINT: SINGLE STUDENT ======================= */
+function StudentPrint({ st, onClose }: { st: Student; onClose: () => void }) {
+  return (
+    <PrintSheet title={`تقرير الطالب: ${st.name}`} subtitle={sectionLabel(st.section)} onClose={onClose}>
+      <StudentReport st={st} />
+    </PrintSheet>
   );
 }
 
@@ -291,6 +353,7 @@ function Dashboard() {
   const [report, setReport] = useState<Student | null>(null);
   const [edit, setEdit] = useState<{ id: string; name: string; section: "أ" | "ب" } | null>(null);
   const [print, setPrint] = useState<"certs" | "results" | null>(null);
+  const [printStudent, setPrintStudent] = useState<Student | null>(null);
   const [toast, setToast] = useState("");
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(""), 2200); };
 
@@ -304,8 +367,8 @@ function Dashboard() {
   const avgPct = started.length ? Math.round(started.reduce((a, s) => a + (totalPoints(s) / TOTAL_POINTS) * 100, 0) / started.length) : 0;
 
   const exportCSV = () => {
-    const head = ["#", "الاسم", "الشعبة", "المحاولات", "النقاط", "من", "التقدم %", "الحالة", "آخر نشاط", ...STATIONS.map((s) => `المحطة ${s.id}`)];
-    const rows = filtered.map((s, i) => [i + 1, s.name, sectionLabel(s.section), s.attempts, totalPoints(s), TOTAL_POINTS, progressPct(s), statusOf(s)[0], fmtDate(s.lastActivity), ...STATIONS.map((st) => s.results[st.id]?.points ?? "")]);
+    const head = ["#", "الاسم", "الشعبة", "المحاولات", "النقاط", "من", "التقدم %", "الحالة", "آخر نشاط", "التقويم الختامي", ...STATIONS.map((s) => `المحطة ${s.id}`)];
+    const rows = filtered.map((s, i) => [i + 1, s.name, sectionLabel(s.section), s.attempts, totalPoints(s), TOTAL_POINTS, progressPct(s), statusOf(s)[0], fmtDate(s.lastActivity), s.final ? `${s.final.score}/${s.final.total}` : "", ...STATIONS.map((st) => s.results[st.id]?.points ?? "")]);
     const csv = "\uFEFF" + [head, ...rows].map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
     download(`نتائج-درس-الحج-${Date.now()}.csv`, csv, "text/csv;charset=utf-8");
     flash("✓ تم تصدير ملف Excel (CSV)");
@@ -335,6 +398,7 @@ function Dashboard() {
           <button className="btn-gold px-3 py-2 text-xs sm:text-sm" onClick={() => setCompOpen(true)}>🏆 مسابقة للمجموعتين (للسحب)</button>
           <button className={tb} onClick={() => setDrawOpen(true)}>🎲 مسابقة بالقرعة</button>
           <button className={tb} onClick={() => setPrint("certs")}>🎓 تقرير الشهادة PDF</button>
+          <button className={tb} onClick={() => setPrint("results")}>📈 تقرير تقدم الطلاب PDF</button>
           <button className={tb} onClick={exportJSON}>📤 تصدير نتائج الطلاب</button>
           <button className={tb} onClick={() => setPlanOpen(true)}>📋 خطة الدرس والحلول</button>
           <button className={tb} onClick={exportCSV}>📊 تصدير Excel (CSV)</button>
@@ -360,7 +424,19 @@ function Dashboard() {
       <Collapse title="🎙️ تخصيص الأصوات وتلاوات المعلم">
         <p className="mb-3 font-bold text-slate-500">ارفع ملفاً صوتياً أو سجّل بصوتك ليُستخدم بدلاً من القراءة الآلية عند الضغط على زر الاستماع في كل محطة.</p>
         <h4 className="mb-2 font-black text-r-green">📖 تلاوات وأصوات المحطات</h4>
-        <div className="grid gap-2 md:grid-cols-2">{STATIONS.map((s) => <AudioRow key={s.id} k={`st-${s.id}`} label={`${s.icon} ${s.id}. ${s.title}`} />)}</div>
+        <div className="space-y-3">{STATIONS.map((s) => (
+          <div key={s.id} className="rounded-2xl border-2 border-emerald-100 bg-r-mint/30 p-3">
+            <p className="mb-2 text-sm font-black text-r-green">{s.icon} المحطة {s.id}: {s.title}</p>
+            <div className="grid gap-2 md:grid-cols-2">
+              {!(s.kind === "mcq" && !s.intro) && <AudioRow k={`st-${s.id}`} label={s.kind === "mcq" ? "📖 نص المحطة / المقدمة" : "🔊 صوت المحطة (الشرح والتعليمات)"} />}
+              {s.kind === "mcq" && s.questions.map((q, qi) => <AudioRow key={qi} k={`st-${s.id}-q${qi}`} label={`❓ السؤال ${qi + 1}: ${q.q}`} />)}
+            </div>
+          </div>
+        ))}</div>
+        <div className="mt-3 rounded-2xl border-2 border-r-gold/40 bg-r-sand/60 p-3">
+          <p className="mb-2 text-sm font-black text-r-gold-dark">📝 التقويم الختامي</p>
+          <div className="grid gap-2 md:grid-cols-2">{FINAL_QUIZ.map((q, qi) => <AudioRow key={qi} k={`final-q${qi}`} label={`❓ السؤال ${qi + 1}: ${q.q}`} />)}</div>
+        </div>
         <h4 className="mb-2 mt-5 font-black text-r-green">🎉 المؤثرات الصوتية التشجيعية</h4>
         <div className="grid gap-2 md:grid-cols-3">
           <AudioRow k="sfx-correct" label="✅ الإجابة الصحيحة" /><AudioRow k="sfx-wrong" label="❌ الإجابة الخاطئة" /><AudioRow k="sfx-win" label="🏆 إتمام المحطة" />
@@ -411,8 +487,8 @@ function Dashboard() {
           <input className="input w-64 py-2" value={q} onChange={(e) => setQ(e.target.value)} placeholder="🔍 بحث عن طالب..." />
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[820px] text-sm">
-            <thead><tr className="bg-r-green text-white">{["#", "الاسم", "الشعبة", "المحاولات", "النقاط", "التقدم", "الحالة", "آخر نشاط", "الإجراءات"].map((h) => <th key={h} className="p-3 first:rounded-tr-xl last:rounded-tl-xl">{h}</th>)}</tr></thead>
+          <table className="w-full min-w-[900px] text-sm">
+            <thead><tr className="bg-r-green text-white">{["#", "الاسم", "الشعبة", "المحاولات", "النقاط", "التقدم", "التقويم الختامي", "الحالة", "آخر نشاط", "الإجراءات"].map((h) => <th key={h} className="p-3 first:rounded-tr-xl last:rounded-tl-xl">{h}</th>)}</tr></thead>
             <tbody>
               {shown.map((s, i) => { const [stt, cls] = statusOf(s); return (
                 <tr key={s.id} className="border-b border-emerald-50 text-center font-bold hover:bg-r-mint/40">
@@ -422,6 +498,7 @@ function Dashboard() {
                   <td className="p-2">{s.attempts}</td>
                   <td className="p-2 text-r-gold-dark">{totalPoints(s)}/{TOTAL_POINTS}</td>
                   <td className="p-2"><div className="flex items-center gap-2"><div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-100"><div className="h-full bg-r-green" style={{ width: `${progressPct(s)}%` }} /></div><span className="text-xs">{doneCount(s)}/12</span></div></td>
+                  <td className="p-2">{s.final ? <span className="rounded-full bg-r-gold/20 px-2 py-1 text-xs font-black text-r-gold-dark">{s.final.score}/{s.final.total}</span> : "—"}</td>
                   <td className="p-2"><span className={`rounded-full px-2 py-1 text-xs ${cls}`}>{stt}</span></td>
                   <td className="p-2 text-xs text-slate-500">{fmtDate(s.lastActivity)}</td>
                   <td className="p-2"><div className="flex justify-center gap-1">
@@ -431,7 +508,7 @@ function Dashboard() {
                   </div></td>
                 </tr>
               ); })}
-              {!shown.length && <tr><td colSpan={9} className="p-6 text-center font-bold text-slate-400">لا يوجد طلاب</td></tr>}
+              {!shown.length && <tr><td colSpan={10} className="p-6 text-center font-bold text-slate-400">لا يوجد طلاب</td></tr>}
             </tbody>
           </table>
         </div>
@@ -461,7 +538,7 @@ function Dashboard() {
           </div>
         </div>
       </Modal>
-      <Modal open={!!report} onClose={() => setReport(null)} title={`📄 تقرير الطالب: ${report?.name ?? ""}`} wide>{report && <StudentReport st={students.find((x) => x.id === report.id) ?? report} />}</Modal>
+      <Modal open={!!report} onClose={() => setReport(null)} title={`📄 تقرير الطالب: ${report?.name ?? ""}`} wide>{report && <><StudentReport st={students.find((x) => x.id === report.id) ?? report} /><button className="btn-gold mt-4" onClick={() => { setPrintStudent(report); setReport(null); }}>🖨️ تقرير الطالب PDF</button></>}</Modal>
       <Modal open={!!edit} onClose={() => setEdit(null)} title="✏️ تعديل بيانات الطالب">
         {edit && (
           <div className="space-y-3">
@@ -474,7 +551,9 @@ function Dashboard() {
           </div>
         )}
       </Modal>
-      {print && <PrintOverlay mode={print} students={filtered} settings={settings} onClose={() => setPrint(null)} />}
+      {print === "certs" && <PrintOverlay students={filtered} settings={settings} onClose={() => setPrint(null)} />}
+      {print === "results" && <ProgressReport students={filtered} scope={sec === "all" ? "جميع الشعب" : sectionLabel(sec)} onClose={() => setPrint(null)} />}
+      {printStudent && <StudentPrint st={students.find((x) => x.id === printStudent.id) ?? printStudent} onClose={() => setPrintStudent(null)} />}
     </div>
   );
 }

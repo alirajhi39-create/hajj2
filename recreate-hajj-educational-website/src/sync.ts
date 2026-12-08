@@ -91,3 +91,46 @@ export function seededShuffle<T>(a: T[], seed: number): T[] {
   return b;
 }
 export const joinUrl = (code: string) => `${location.origin}${location.pathname}#/play?code=${code}`;
+
+/* ---------- per-competition live channel (history first, then live stream) ---------- */
+export const compTopic = (code: string) => `${NS}-race-${code}`;
+export type ChanMsg = RemoteMsg & { _t: number; _live: boolean };
+export function openChannel(topic: string, onMsg: (m: ChanMsg) => void, onStatus?: (s: SyncStatus) => void) {
+  let closed = false;
+  let es: EventSource | null = null;
+  const seen = new Set<string>();
+  const handle = (line: string, live: boolean) => {
+    try {
+      const ev = JSON.parse(line);
+      if (ev.event !== "message" || !ev.message || seen.has(ev.id)) return ev.id as string | undefined;
+      seen.add(ev.id);
+      const m = JSON.parse(ev.message);
+      if (m && m.k) onMsg({ ...m, _t: ev.time * 1000, _live: live });
+      return ev.id as string;
+    } catch { return undefined; }
+  };
+  onStatus?.("connecting");
+  (async () => {
+    let last = "all";
+    for (let i = 0; i < 3 && !closed; i++) {
+      try {
+        const r = await fetch(`${BASE}/${topic}/json?poll=1&since=all`);
+        const txt = await r.text();
+        txt.split("\n").filter(Boolean).forEach((l) => { const id = handle(l, false); if (id) last = id; });
+        break;
+      } catch { await new Promise((res) => setTimeout(res, 1500)); }
+    }
+    if (closed) return;
+    es = new EventSource(`${BASE}/${topic}/sse?since=${last}`);
+    es.onopen = () => onStatus?.("live");
+    es.onmessage = (e) => handle(e.data, true);
+    es.onerror = () => onStatus?.(es && es.readyState === EventSource.CLOSED ? "error" : "connecting");
+  })();
+  return () => { closed = true; es?.close(); };
+}
+export function sendRace(code: string, msg: RemoteMsg) {
+  return fetch(`${BASE}/${compTopic(code)}`, { method: "POST", body: JSON.stringify(msg) }).catch(() => publish(compTopic(code), msg));
+}
+/* race timing (seconds) */
+export const RACE_COUNTDOWN = 4;
+export const RACE_REVEAL = 3;

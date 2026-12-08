@@ -83,6 +83,19 @@ export default function Certificate() {
       </section>
 
       {finished && (
+        <div className="card no-print flex flex-wrap items-center justify-between gap-3 border-2 border-r-gold/50 bg-r-sand p-5">
+          <div className="flex items-center gap-3">
+            <span className="text-4xl">📝</span>
+            <div>
+              <p className="text-lg font-black text-r-deep">التقويم الختامي</p>
+              <p className="font-bold text-slate-600">{st.final ? `نتيجتك: ${st.final.score} من ${st.final.total}` : "لم تؤدِّ التقويم الختامي بعد — 5 أسئلة سريعة"}</p>
+            </div>
+          </div>
+          <button className={st.final ? "btn-ghost" : "btn-gold"} onClick={() => nav("/final")}>{st.final ? "🔄 إعادة التقويم" : "✍️ ابدأ التقويم الختامي"}</button>
+        </div>
+      )}
+
+      {finished && (
         <>
           <CertificateCard st={st} settings={settings} />
           <div className="no-print flex flex-wrap justify-center gap-3">

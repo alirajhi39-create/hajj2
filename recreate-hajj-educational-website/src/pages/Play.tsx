@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { nav, Confetti } from "../components/common";
 import { STATIONS } from "../data";
 import { useStore, actions, sectionLabel, type Play as PlayT } from "../store";
-import { decodeComp, seededShuffle, joinUrl, pull, TOPIC_COMP, type CompCfg } from "../sync";
+import { decodeComp, seededShuffle, joinUrl, openChannel, compTopic, sendRace, RACE_COUNTDOWN, RACE_REVEAL, type CompCfg, type ChanMsg, type SyncStatus } from "../sync";
 import { sfx } from "../sound";
+import { PrintSheet, StatBox, th, td } from "../components/PrintSheet";
 
+/* ======================= shared helpers ======================= */
 type Q = { q: string; options: string[]; correct: number };
 export function buildPool(): Q[] {
   const out: Q[] = [];
@@ -15,65 +17,131 @@ export function buildPool(): Q[] {
   });
   return out;
 }
-const groupName = (cfg: CompCfg, g: number) => (cfg.mode === "section" ? (g === 0 ? "المجموعة الأولى" : "المجموعة الثانية") : "");
 const modeLabel = (cfg: { mode: string }) => (cfg.mode === "pvp" ? "طالب ضد طالب" : "منافسة شعبة كاملة");
 const pidKey = "hajj-player-id";
 const myPid = () => { let p = localStorage.getItem(pidKey); if (!p) { p = Math.random().toString(36).slice(2, 10); localStorage.setItem(pidKey, p); } return p; };
+const raceQuestions = (cfg: CompCfg, round: number) => seededShuffle(buildPool(), cfg.seed + round * 7919).slice(0, cfg.count);
+const raceEnd = (start: number, cfg: CompCfg) => start + (RACE_COUNTDOWN + cfg.count * (cfg.time + RACE_REVEAL)) * 1000;
 
-/* --------- Quiz runner on the student's device --------- */
-function QuizRunner({ cfg, playerName, onFinish }: { cfg: CompCfg; playerName: string; onFinish: (score: number, correct: number, total: number) => void }) {
-  const qs = useMemo(() => seededShuffle(buildPool(), cfg.seed).slice(0, cfg.count), [cfg.seed, cfg.count]);
-  const [i, setI] = useState(0);
-  const [left, setLeft] = useState(cfg.time);
-  const [picked, setPicked] = useState<number | null>(null);
-  const [score, setScore] = useState(0);
-  const [correct, setCorrect] = useState(0);
-  const q = qs[i];
-  const revealed = picked !== null || left <= 0;
+type Clock = { phase: "countdown" | "answer" | "reveal" | "over"; q: number; left: number; count: number };
+function useRaceClock(start: number | null, cfg: CompCfg): Clock | null {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { if (!start) return; const t = setInterval(() => setNow(Date.now()), 200); return () => clearInterval(t); }, [start]);
+  if (!start) return null;
+  const el = (now - start) / 1000 - RACE_COUNTDOWN;
+  if (el < 0) return { phase: "countdown", q: 0, left: cfg.time, count: Math.ceil(-el) };
+  const slot = cfg.time + RACE_REVEAL;
+  const q = Math.floor(el / slot);
+  if (q >= cfg.count) return { phase: "over", q: cfg.count - 1, left: 0, count: 0 };
+  const within = el - q * slot;
+  return within < cfg.time ? { phase: "answer", q, left: Math.ceil(cfg.time - within), count: 0 } : { phase: "reveal", q, left: 0, count: 0 };
+}
 
-  useEffect(() => { setLeft(cfg.time); setPicked(null); }, [i, cfg.time]);
+/* ======================= race channel state ======================= */
+type BoardRow = [string, string, number, number]; // pid, name, score, correct
+type Board = { top: BoardRow[]; dnf: [string, string][]; total: number };
+type RaceState = { name?: string; round: number; phase: "lobby" | "running" | "results"; start: number | null; startLive: boolean; plays: Record<string, PlayT>; board: Board | null };
+const init: RaceState = { round: 1, phase: "lobby", start: null, startLive: false, plays: {}, board: null };
+
+function reducer(s: RaceState, m: ChanMsg): RaceState {
+  switch (m.k) {
+    case "info": return { ...s, name: String(m.name ?? "") };
+    case "play": {
+      const p = m.p as PlayT; const key = `${p.round ?? 1}:${p.pid}`; const old = s.plays[key];
+      if (old && ((old.done && !p.done) || old.at > p.at)) return s;
+      return { ...s, plays: { ...s.plays, [key]: p } };
+    }
+    case "start": return { ...s, round: Number(m.round) || 1, phase: "running", start: m._live ? Date.now() : m._t, startLive: m._live, board: null };
+    case "results": return Number(m.round) >= s.round ? { ...s, round: Number(m.round), phase: "results", board: m.board as Board } : s;
+    case "lobby": return Number(m.round) >= s.round ? { ...s, round: Number(m.round), phase: "lobby", start: null, startLive: false, board: null } : s;
+    default: return s;
+  }
+}
+function useRace(code: string | null) {
+  const [state, dispatch] = useReducer(reducer, init);
+  const [status, setStatus] = useState<SyncStatus>("off");
   useEffect(() => {
-    if (revealed) return;
-    const t = setInterval(() => setLeft((l) => { if (l <= 1) { sfx.wrong(); return 0; } return l - 1; }), 1000);
-    return () => clearInterval(t);
-  }, [revealed, i]);
+    if (!code) return;
+    return openChannel(compTopic(code), dispatch, setStatus);
+  }, [code]);
+  const roundPlays = Object.values(state.plays).filter((p) => (p.round ?? 1) === state.round);
+  return { state, status, roundPlays };
+}
+function computeBoard(plays: PlayT[], total: number): Board {
+  const done = plays.filter((p) => p.done).sort((a, b) => b.score - a.score || b.correct - a.correct || a.at - b.at);
+  return { top: done.map((p) => [p.pid, p.name, p.score, p.correct]), dnf: plays.filter((p) => !p.done).map((p) => [p.pid, p.name]), total };
+}
 
-  const choose = (oi: number) => {
-    if (revealed) return;
-    setPicked(oi);
-    const ok = oi === q.correct;
-    ok ? sfx.correct() : sfx.wrong();
-    if (ok) { setScore((s) => s + 10 + left); setCorrect((c) => c + 1); }
-  };
-  const next = () => { if (i + 1 >= qs.length) onFinish(score, correct, qs.length); else setI(i + 1); };
-
+/* ======================= podium (teacher + students) ======================= */
+function Podium({ board, me }: { board: Board; me?: string }) {
+  const [a, b, c] = board.top;
+  const rest = board.top.slice(3);
+  const col = (r: BoardRow | undefined, place: number, h: string, color: string) => (
+    <div className="flex flex-1 flex-col items-center justify-end">
+      {r ? (
+        <>
+          <div className={`text-4xl sm:text-5xl ${place === 1 ? "animate-float" : ""}`}>{["🥇", "🥈", "🥉"][place - 1]}</div>
+          <p className={`mt-1 max-w-full truncate px-1 text-center text-base font-black sm:text-lg ${r[0] === me ? "rounded-lg bg-r-gold/30 px-2 text-r-deep" : "text-r-deep"}`}>{r[1]}{r[0] === me && " (أنت)"}</p>
+          <p className="text-sm font-black text-r-gold-dark">{r[2]} نقطة • {r[3]}/{board.total}</p>
+        </>
+      ) : <div className="text-3xl opacity-20">—</div>}
+      <div className={`mt-2 grid w-full place-items-center rounded-t-2xl ${h} ${color} text-4xl font-black text-white shadow-inner`}>{place}</div>
+    </div>
+  );
   return (
-    <div className="space-y-5">
-      <div className="flex items-center justify-between gap-3">
-        <span className="chip">سؤال {i + 1} / {qs.length}</span>
-        <span className="chip">🙋 {playerName} • ⭐ {score}</span>
-        <span className={`grid h-16 w-16 place-items-center rounded-full border-4 text-2xl font-black ${left <= 5 ? "animate-pulse border-rose-400 text-rose-600" : "border-r-green text-r-green"}`}>{left}</span>
+    <div>
+      <div className="mx-auto flex max-w-xl items-end gap-2 sm:gap-4">
+        {col(b, 2, "h-24 sm:h-28", "bg-gradient-to-b from-slate-300 to-slate-500")}
+        {col(a, 1, "h-36 sm:h-40", "bg-gradient-to-b from-amber-300 to-r-gold-dark")}
+        {col(c, 3, "h-16 sm:h-20", "bg-gradient-to-b from-orange-300 to-orange-600")}
       </div>
-      <div className="h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full bg-r-gold transition-all duration-1000" style={{ width: `${(left / cfg.time) * 100}%` }} /></div>
-      <h2 className="rounded-2xl bg-r-mint p-5 text-center text-xl font-black leading-relaxed text-r-deep sm:text-2xl">{q.q}</h2>
-      <div className="grid gap-3 sm:grid-cols-2">
-        {q.options.map((o, oi) => {
-          const ok = revealed && oi === q.correct;
-          const bad = picked === oi && oi !== q.correct;
-          return <button key={oi} onClick={() => choose(oi)} className={`cursor-pointer rounded-2xl border-2 px-4 py-4 text-lg font-black transition ${ok ? "border-emerald-500 bg-emerald-50 text-emerald-800" : bad ? "animate-shake border-rose-400 bg-rose-50 text-rose-700" : "border-emerald-100 bg-white text-slate-700 hover:border-r-green"}`}>{o}</button>;
-        })}
-      </div>
-      {revealed && (
-        <div className="text-center">
-          <p className={`mb-3 text-lg font-black ${picked === q.correct ? "text-emerald-700" : "text-rose-600"}`}>{picked === q.correct ? "🎉 إجابة صحيحة!" : left <= 0 && picked === null ? "⏰ انتهى الوقت!" : "❌ إجابة غير صحيحة"}</p>
-          <button className="btn-gold px-10" onClick={next}>{i + 1 >= qs.length ? "🏁 النتيجة" : "السؤال التالي ←"}</button>
+      <div className="h-2 rounded-full bg-r-deep/80" />
+      {rest.length > 0 && (
+        <div className="mt-5 space-y-2">
+          {rest.map((r, i) => (
+            <div key={r[0]} className={`flex items-center gap-3 rounded-xl border-2 px-4 py-2 font-black ${r[0] === me ? "border-r-gold bg-r-gold/15" : "border-emerald-100 bg-white"}`}>
+              <span className="grid h-8 w-8 place-items-center rounded-full bg-r-mint text-r-deep">{i + 4}</span>
+              <span className="flex-1 text-r-deep">{r[1]}{r[0] === me && " (أنت)"}</span>
+              <span className="text-sm text-slate-500">{r[3]}/{board.total} صحيحة</span>
+              <span className="w-16 text-left text-r-gold-dark">{r[2]}</span>
+            </div>
+          ))}
         </div>
       )}
+      {board.dnf.length > 0 && <p className="mt-3 text-center text-sm font-bold text-slate-400">لم يُكمل: {board.dnf.map((d) => d[1]).join("، ")}</p>}
     </div>
   );
 }
 
-/* --------- /play : student joins by code from any device --------- */
+/* ======================= question card ======================= */
+function QuestionCard({ q, clock, cfg, picked, onPick, index }: { q: Q; clock: Clock; cfg: CompCfg; picked?: number; onPick?: (i: number) => void; index: number }) {
+  const reveal = clock.phase === "reveal" || clock.phase === "over";
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3">
+        <span className="chip">سؤال {index + 1} / {cfg.count}</span>
+        <span className={`grid h-16 w-16 place-items-center rounded-full border-4 text-2xl font-black ${reveal ? "border-slate-200 text-slate-400" : clock.left <= 5 ? "animate-pulse border-rose-400 text-rose-600" : "border-r-green text-r-green"}`}>{reveal ? "⏸" : clock.left}</span>
+      </div>
+      <div className="h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full bg-r-gold transition-all duration-200" style={{ width: `${reveal ? 0 : (clock.left / cfg.time) * 100}%` }} /></div>
+      <h2 className="rounded-2xl bg-r-mint p-5 text-center text-xl font-black leading-relaxed text-r-deep sm:text-2xl">{q.q}</h2>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {q.options.map((o, oi) => {
+          const ok = reveal && oi === q.correct;
+          const bad = reveal && picked === oi && oi !== q.correct;
+          const sel = !reveal && picked === oi;
+          return (
+            <button key={oi} disabled={!onPick || picked !== undefined || reveal} onClick={() => onPick?.(oi)}
+              className={`rounded-2xl border-2 px-4 py-4 text-lg font-black transition ${onPick && picked === undefined && !reveal ? "cursor-pointer hover:border-r-green" : ""} ${ok ? "border-emerald-500 bg-emerald-50 text-emerald-800" : bad ? "border-rose-400 bg-rose-50 text-rose-700" : sel ? "border-r-gold bg-r-gold/20 text-r-deep" : "border-emerald-100 bg-white text-slate-700"}`}>
+              {o}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ======================= /play : student device ======================= */
 export default function Play() {
   const students = useStore((s) => s.students);
   const currentId = useStore((s) => s.currentId);
@@ -81,10 +149,8 @@ export default function Play() {
   const initial = new URLSearchParams(window.location.hash.split("?")[1] ?? "").get("code") ?? "";
   const [code, setCode] = useState(initial);
   const [name, setName] = useState(me?.name ?? "");
-  const [group, setGroup] = useState(0);
   const [err, setErr] = useState("");
-  const [cfg, setCfg] = useState<CompCfg | null>(null);
-  const [result, setResult] = useState<{ score: number; correct: number; total: number } | null>(null);
+  const [joined, setJoined] = useState<string | null>(null);
   const preview = decodeComp(code.trim());
   const roster = preview ? students.filter((s) => s.section === preview.section) : [];
 
@@ -92,97 +158,184 @@ export default function Play() {
     const c = decodeComp(code.trim());
     if (!c) { setErr("الرمز غير صحيح — اطلب الرمز من معلمك 🔑"); sfx.wrong(); return; }
     if (name.trim().length < 2) { setErr("اكتب اسمك أولاً ✍️"); sfx.wrong(); return; }
-    setErr(""); setCfg(c); setResult(null); sfx.correct();
-    actions.sendPlay(code.trim(), { pid: myPid(), name: name.trim(), group, score: 0, correct: 0, total: c.count, done: false, at: Date.now() });
+    setErr(""); setJoined(code.trim()); sfx.correct();
   };
-  const finish = (score: number, correct: number, total: number) => {
-    setResult({ score, correct, total }); sfx.win();
-    actions.sendPlay(code.trim(), { pid: myPid(), name: name.trim(), group, score, correct, total, done: true, at: Date.now() });
-  };
+
+  if (joined) return <StudentRace code={joined} cfg={decodeComp(joined)!} name={name.trim()} onLeave={() => setJoined(null)} />;
 
   return (
     <div className="mx-auto max-w-3xl fade-up">
-      <section className="card p-6 sm:p-10">
-        {!cfg && (
-          <div className="text-center">
-            <div className="text-6xl">🏆</div>
-            <h1 className="mt-2 text-2xl font-black text-r-deep sm:text-3xl">دخول المسابقة بالرمز</h1>
-            <p className="mt-1 font-bold text-slate-500">اكتب الرمز المكوّن من 6 أرقام الظاهر على شاشة المعلم، أو امسح رمز QR بجهازك 📱</p>
-            <input className="input mx-auto mt-5 max-w-xs text-center text-3xl tracking-[0.35em]" maxLength={6} inputMode="numeric" value={code} onChange={(e) => { setCode(e.target.value.replace(/\D/g, "")); setErr(""); }} placeholder="000000" />
-            {preview && <p className="mt-2 text-sm font-black text-emerald-700">✓ {modeLabel(preview)} • {sectionLabel(preview.section)} • {preview.count} أسئلة • {preview.time} ث</p>}
-            <input className="input mx-auto mt-3 max-w-xs text-center" value={name} onChange={(e) => setName(e.target.value)} placeholder="اسمك" />
-            {roster.length > 0 && (
-              <div className="mx-auto mt-3 flex max-w-lg flex-wrap justify-center gap-2">
-                {roster.map((s) => <button key={s.id} onClick={() => setName(s.name)} className={`cursor-pointer rounded-full border-2 px-3 py-1 text-sm font-black ${name === s.name ? "border-r-gold bg-r-gold/20" : "border-emerald-100 bg-r-mint/60 text-r-deep"}`}>🙋 {s.name}</button>)}
-              </div>
-            )}
-            {preview?.mode === "section" && (
-              <div className="mx-auto mt-4 grid max-w-sm grid-cols-2 gap-3">
-                {[0, 1].map((g) => <button key={g} onClick={() => setGroup(g)} className={`cursor-pointer rounded-2xl border-2 p-3 font-black ${group === g ? "border-r-green bg-r-green text-white" : "border-emerald-200 bg-white text-r-deep"}`}>{g === 0 ? "🟢" : "🟡"} {groupName(preview, g)}</button>)}
-              </div>
-            )}
-            {err && <p className="animate-shake mt-3 font-bold text-rose-600">{err}</p>}
-            <div className="mt-5 flex flex-wrap justify-center gap-3">
-              <button className="btn-primary px-10" onClick={join}>🚀 دخول</button>
-              <button className="btn-ghost" onClick={() => nav("/")}>→ رجوع</button>
-            </div>
+      <section className="card p-6 text-center sm:p-10">
+        <div className="text-6xl">🏆</div>
+        <h1 className="mt-2 text-2xl font-black text-r-deep sm:text-3xl">دخول المسابقة بالرمز</h1>
+        <p className="mt-1 font-bold text-slate-500">اكتب الرمز المكوّن من 6 أرقام الظاهر على شاشة المعلم، أو امسح رمز QR بجهازك 📱</p>
+        <input className="input mx-auto mt-5 max-w-xs text-center text-3xl tracking-[0.35em]" maxLength={6} inputMode="numeric" value={code} onChange={(e) => { setCode(e.target.value.replace(/\D/g, "")); setErr(""); }} placeholder="000000" />
+        {preview && <p className="mt-2 text-sm font-black text-emerald-700">✓ {modeLabel(preview)} • {sectionLabel(preview.section)} • {preview.count} أسئلة • {preview.time} ث</p>}
+        <input className="input mx-auto mt-3 max-w-xs text-center" value={name} onChange={(e) => setName(e.target.value)} placeholder="اسمك" />
+        {roster.length > 0 && (
+          <div className="mx-auto mt-3 flex max-w-lg flex-wrap justify-center gap-2">
+            {roster.map((s) => <button key={s.id} onClick={() => setName(s.name)} className={`cursor-pointer rounded-full border-2 px-3 py-1 text-sm font-black ${name === s.name ? "border-r-gold bg-r-gold/20" : "border-emerald-100 bg-r-mint/60 text-r-deep"}`}>🙋 {s.name}</button>)}
           </div>
         )}
-        {cfg && !result && (
-          <>
-            <h2 className="mb-4 text-center text-xl font-black text-r-deep">🏆 مسابقة حج بيت الله الحرام <span className="text-sm text-slate-400">({modeLabel(cfg)}{cfg.mode === "section" ? ` • ${groupName(cfg, group)}` : ""})</span></h2>
-            <QuizRunner cfg={cfg} playerName={name.trim()} onFinish={finish} />
-          </>
-        )}
-        {cfg && result && <Result code={code.trim()} cfg={cfg} res={result} name={name.trim()} onAgain={() => { setResult(null); setCfg(null); }} />}
+        {err && <p className="animate-shake mt-3 font-bold text-rose-600">{err}</p>}
+        <div className="mt-5 flex flex-wrap justify-center gap-3">
+          <button className="btn-primary px-10" onClick={join}>🚀 دخول</button>
+          <button className="btn-ghost" onClick={() => nav("/")}>→ رجوع</button>
+        </div>
       </section>
     </div>
   );
 }
 
-function Result({ code, cfg, res, name, onAgain }: { code: string; cfg: CompCfg; res: { score: number; correct: number; total: number }; name: string; onAgain: () => void }) {
-  const [board, setBoard] = useState<PlayT[] | null>(null);
-  const load = () => {
-    pull([TOPIC_COMP]).then((ms) => {
-      const map = new Map<string, PlayT>();
-      ms.forEach((m) => { if (m.k === "play" && m.code === code) { const p = m.p as PlayT; const o = map.get(p.pid); if (!o || (p.done && !o.done) || (p.done === o.done && p.at > o.at)) map.set(p.pid, p); } });
-      setBoard([...map.values()].filter((p) => p.done).sort((a, b) => b.score - a.score));
-    }).catch(() => setBoard([]));
+function StudentRace({ code, cfg, name, onLeave }: { code: string; cfg: CompCfg; name: string; onLeave: () => void }) {
+  const pid = useMemo(myPid, []);
+  const { state, status, roundPlays } = useRace(code);
+  const clock = useRaceClock(state.phase === "running" && state.startLive ? state.start : null, cfg);
+  const qs = useMemo(() => raceQuestions(cfg, state.round), [cfg, state.round]);
+  const [answers, setAnswers] = useState<Record<number, { oi: number; left: number }>>({});
+  const joinedRounds = useRef(new Set<number>());
+  const sentFinal = useRef(new Set<number>());
+  const iJoined = roundPlays.some((p) => p.pid === pid) || joinedRounds.current.has(state.round);
+
+  // join the current round while it is in the lobby
+  useEffect(() => {
+    if (status !== "live" || state.phase !== "lobby" || joinedRounds.current.has(state.round)) return;
+    joinedRounds.current.add(state.round);
+    setAnswers({});
+    actions.sendPlay(code, { pid, round: state.round, name, group: 0, score: 0, correct: 0, total: cfg.count, done: false, at: Date.now() });
+  }, [status, state.phase, state.round]); // eslint-disable-line
+
+  // countdown beeps
+  useEffect(() => { if (clock?.phase === "countdown") sfx.click(); }, [clock?.count]); // eslint-disable-line
+  // race over → send my result once
+  useEffect(() => {
+    if (clock?.phase !== "over" || sentFinal.current.has(state.round) || !iJoined) return;
+    sentFinal.current.add(state.round);
+    let score = 0, correct = 0;
+    qs.forEach((q, i) => { const a = answers[i]; if (a && a.oi === q.correct) { correct++; score += 10 + a.left; } });
+    actions.sendPlay(code, { pid, round: state.round, name, group: 0, score, correct, total: cfg.count, done: true, at: Date.now() });
+  }, [clock?.phase]); // eslint-disable-line
+  useEffect(() => { if (state.phase === "results") sfx.win(); }, [state.phase]);
+
+  const pick = (oi: number) => {
+    if (!clock || clock.phase !== "answer" || answers[clock.q]) return;
+    setAnswers((a) => ({ ...a, [clock.q]: { oi, left: clock.left } }));
+    oi === qs[clock.q].correct ? sfx.correct() : sfx.wrong();
   };
-  useEffect(() => { const t = setTimeout(load, 1500); return () => clearTimeout(t); }, []); // eslint-disable-line
+  const myScore = qs.reduce((s, q, i) => (answers[i] && answers[i].oi === q.correct && (clock?.phase === "over" || (clock && (i < clock.q || clock.phase === "reveal"))) ? s + 10 + answers[i].left : s), 0);
+  const myRank = state.board ? state.board.top.findIndex((r) => r[0] === pid) + 1 : 0;
+
   return (
-    <div className="text-center">
-      <Confetti count={40} />
-      <div className="text-6xl">🎉</div>
-      <h2 className="mt-2 text-2xl font-black text-r-deep">أحسنت يا {name}! نتيجتك: {res.score} نقطة</h2>
-      <p className="font-bold text-slate-500">إجابات صحيحة: {res.correct} من {res.total} • تم إرسال نتيجتك إلى المعلم ✅</p>
-      <h3 className="mt-6 font-black text-r-deep">🏅 لوحة المتصدرين {cfg.mode === "section" && "(حسب الطلاب)"}</h3>
-      {board === null ? <p className="mt-2 font-bold text-slate-400">جارٍ التحميل...</p> : (
-        <ol className="mx-auto mt-2 max-w-sm space-y-2">
-          {board.slice(0, 10).map((p, i) => <li key={p.pid} className="flex justify-between rounded-xl bg-r-mint px-4 py-2 font-black text-r-deep"><span>{["🥇", "🥈", "🥉"][i] ?? i + 1} {p.name}</span><span>{p.score}</span></li>)}
-          {!board.length && <li className="font-bold text-slate-400">لا توجد نتائج بعد</li>}
-        </ol>
-      )}
-      <div className="mt-5 flex flex-wrap justify-center gap-3"><button className="btn-ghost" onClick={load}>🔄 تحديث اللوحة</button><button className="btn-primary" onClick={onAgain}>↩ مسابقة أخرى</button><button className="btn-ghost" onClick={() => nav("/")}>🏠 الرئيسية</button></div>
+    <div className="mx-auto max-w-3xl fade-up">
+      <section className="card p-6 sm:p-8">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-black text-r-deep">🏆 {state.name || "مسابقة حج بيت الله الحرام"}</h2>
+          <div className="flex items-center gap-2">
+            <span className="chip">🙋 {name}</span>
+            <span className={`h-3 w-3 rounded-full ${status === "live" ? "bg-emerald-500" : "animate-pulse bg-amber-400"}`} title={status === "live" ? "متصل" : "جارٍ الاتصال"} />
+          </div>
+        </div>
+
+        {status !== "live" && state.phase === "lobby" && <p className="p-8 text-center font-bold text-slate-500">⏳ جارٍ الاتصال بالمسابقة...</p>}
+
+        {status === "live" && state.phase === "lobby" && (
+          <div className="py-6 text-center">
+            <div className="text-6xl animate-float">⏳</div>
+            <h3 className="mt-3 text-2xl font-black text-r-deep">أنت في غرفة الانتظار</h3>
+            <p className="mt-1 font-bold text-slate-500">سيبدأ السباق لجميع الطلاب في وقت واحد عندما يضغط المعلم «ابدأ السباق»</p>
+            <p className="mt-5 font-black text-r-green">👥 المنضمّون ({roundPlays.length})</p>
+            <div className="mt-2 flex flex-wrap justify-center gap-2">{roundPlays.map((p) => <span key={p.pid} className={`chip ${p.pid === pid ? "border-r-gold bg-r-gold/20" : ""}`}>{p.name}</span>)}</div>
+          </div>
+        )}
+
+        {state.phase === "running" && (!state.startLive || !iJoined) && (
+          <div className="py-8 text-center">
+            <div className="text-6xl">🏃</div>
+            <h3 className="mt-3 text-xl font-black text-r-deep">السباق جارٍ الآن</h3>
+            <p className="mt-1 font-bold text-slate-500">انتظر حتى تظهر النتائج، ثم انضم للجولة القادمة.</p>
+          </div>
+        )}
+
+        {state.phase === "running" && state.startLive && iJoined && clock && (
+          clock.phase === "countdown" ? (
+            <div className="py-10 text-center">
+              <p className="text-xl font-black text-slate-500">استعد! يبدأ السباق خلال</p>
+              <p key={clock.count} className="animate-pop text-9xl font-black text-r-green">{clock.count}</p>
+            </div>
+          ) : clock.phase === "over" ? (
+            <div className="py-8 text-center">
+              <div className="text-6xl">🏁</div>
+              <h3 className="mt-3 text-2xl font-black text-r-deep">انتهيت! نقاطك: {myScore}</h3>
+              <p className="mt-1 font-bold text-slate-500">بانتظار انتهاء جميع الطلاب وإعلان النتائج... ({roundPlays.filter((p) => p.done).length}/{roundPlays.length})</p>
+            </div>
+          ) : (
+            <>
+              <div className="mb-3 text-left"><span className="chip border-r-gold/60 text-r-gold-dark">⭐ {myScore}</span></div>
+              <QuestionCard q={qs[clock.q]} clock={clock} cfg={cfg} index={clock.q} picked={answers[clock.q]?.oi} onPick={pick} />
+              {clock.phase === "answer" && answers[clock.q] && <p className="mt-4 text-center font-black text-r-green">✓ تم تسجيل إجابتك — بانتظار انتهاء الوقت للجميع</p>}
+              {clock.phase === "reveal" && <p className={`mt-4 text-center text-lg font-black ${answers[clock.q]?.oi === qs[clock.q].correct ? "text-emerald-700" : "text-rose-600"}`}>{answers[clock.q] ? (answers[clock.q].oi === qs[clock.q].correct ? `🎉 إجابة صحيحة! +${10 + answers[clock.q].left}` : "❌ إجابة غير صحيحة") : "⏰ انتهى الوقت!"}</p>}
+            </>
+          )
+        )}
+
+        {state.phase === "results" && state.board && (
+          <div className="text-center">
+            {myRank > 0 && myRank <= 3 && <Confetti count={60} />}
+            <h3 className="text-2xl font-black text-r-deep">🏆 النتائج النهائية</h3>
+            {myRank > 0 ? <p className="mt-1 text-lg font-black text-r-gold-dark">ترتيبك: {myRank} من {state.board.top.length}</p> : <p className="mt-1 font-bold text-slate-500">لم تشارك في هذه الجولة</p>}
+            <div className="mt-6"><Podium board={state.board} me={pid} /></div>
+            <p className="mt-5 text-sm font-bold text-slate-400">ستنضم تلقائياً إلى الجولة القادمة عندما يبدأها المعلم.</p>
+          </div>
+        )}
+
+        <div className="mt-6 text-center"><button className="btn-ghost px-4 py-2 text-sm" onClick={onLeave}>← خروج من المسابقة</button></div>
+      </section>
     </div>
   );
 }
 
-/* --------- /comp/:code : teacher live screen (projector) --------- */
+/* ======================= /comp/:code : teacher live screen ======================= */
 export function CompetitionScreen({ code }: { code: string }) {
   const comps = useStore((s) => s.competitions);
-  const sync = useStore((s) => s.sync);
   const comp = comps.find((c) => c.code === code);
   const cfg = decodeComp(code);
+  const { state, status, roundPlays } = useRace(cfg ? code : null);
+  const clock = useRaceClock(state.phase === "running" ? state.start : null, cfg ?? { mode: "pvp", section: "أ", count: 1, time: 10, seed: 0 });
+  const qs = useMemo(() => (cfg ? raceQuestions(cfg, state.round) : []), [code, state.round]); // eslint-disable-line
   const [qr, setQr] = useState("");
-  const [final, setFinal] = useState(false);
+  const [report, setReport] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const published = useRef(new Set<number>());
+
   useEffect(() => { QRCode.toDataURL(joinUrl(code), { margin: 1, width: 360, color: { dark: "#0b4f3f" } }).then(setQr).catch(() => {}); }, [code]);
+  // mirror plays into the teacher store (dashboard / reports)
+  useEffect(() => { roundPlays.forEach((p) => actions.mergePlay(code, p)); }, [roundPlays.length, roundPlays.filter((p) => p.done).length]); // eslint-disable-line
+  useEffect(() => { if (state.phase !== "running") setStarting(false); else setStarting(false); }, [state.phase]);
+  useEffect(() => { if (state.phase === "results") sfx.win(); }, [state.phase]);
+
+  // auto-announce results when everyone has finished (or after a grace period)
+  const doneCount = roundPlays.filter((p) => p.done).length;
+  const announce = () => {
+    if (!cfg || published.current.has(state.round)) return;
+    published.current.add(state.round);
+    sendRace(code, { k: "results", round: state.round, board: computeBoard(roundPlays, cfg.count) });
+  };
+  useEffect(() => {
+    if (state.phase !== "running" || !state.start || !cfg) return;
+    const t = setInterval(() => {
+      const end = raceEnd(state.start!, cfg);
+      const all = roundPlays.length > 0 && roundPlays.every((p) => p.done);
+      if ((Date.now() >= end && all) || Date.now() >= end + 8000) announce();
+    }, 1000);
+    return () => clearInterval(t);
+  }, [state.phase, state.start, doneCount, roundPlays.length]); // eslint-disable-line
+
   if (!cfg) return <div className="card p-8 text-center font-black text-rose-600">رمز المسابقة غير صالح. <button className="btn-ghost mr-2" onClick={() => nav("/teacher")}>رجوع</button></div>;
 
-  const plays = [...(comp?.plays ?? [])].sort((a, b) => Number(b.done) - Number(a.done) || b.score - a.score);
-  const done = plays.filter((p) => p.done);
-  const teams = [0, 1].map((g) => done.filter((p) => p.group === g).reduce((a, p) => a + p.score, 0));
-  const winner = cfg.mode === "section" ? (teams[0] === teams[1] ? null : teams[0] > teams[1] ? groupName(cfg, 0) : groupName(cfg, 1)) : done[0]?.name ?? null;
+  const start = () => { setStarting(true); sfx.click(); sendRace(code, { k: "start", round: state.round }); };
+  const newRound = () => { sendRace(code, { k: "lobby", round: state.round + 1 }); };
+  const board = state.board ?? computeBoard(roundPlays, cfg.count);
+  const title = comp?.name ?? state.name ?? "مسابقة حج بيت الله الحرام";
 
   return (
     <div className="mx-auto max-w-5xl space-y-5 fade-up">
@@ -190,58 +343,104 @@ export function CompetitionScreen({ code }: { code: string }) {
         <div className="text-center md:text-right">
           <p className="font-bold text-slate-500">ادخل من جهازك إلى «🏆 المسابقة» واكتب الرمز:</p>
           <p className="text-6xl font-black tracking-[0.25em] text-r-green sm:text-7xl" dir="ltr">{code}</p>
-          <h1 className="mt-2 text-2xl font-black text-r-deep">🏆 {comp?.name ?? "مسابقة حج بيت الله الحرام"}</h1>
+          <h1 className="mt-2 text-2xl font-black text-r-deep">🏆 {title} <span className="text-base text-slate-400">— الجولة {state.round}</span></h1>
           <p className="font-bold text-slate-500">{modeLabel(cfg)} • {sectionLabel(cfg.section)} • {cfg.count} أسئلة • {cfg.time} ث لكل سؤال</p>
-          <p className="mt-2 break-all text-xs font-bold text-slate-400" dir="ltr">{joinUrl(code)}</p>
-          <span className={`mt-3 inline-block rounded-full px-3 py-1 text-xs font-black ${sync === "live" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}`}>{sync === "live" ? "🟢 متصل — النتائج تصل مباشرة من الأجهزة" : "🟡 جارٍ الاتصال..."}</span>
+          <span className={`mt-3 inline-block rounded-full px-3 py-1 text-xs font-black ${status === "live" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}`}>{status === "live" ? "🟢 متصل بأجهزة الطلاب" : "🟡 جارٍ الاتصال..."}</span>
         </div>
-        {qr && <img src={qr} alt="رمز QR للدخول إلى المسابقة" className="mx-auto h-48 w-48 rounded-2xl border-4 border-r-gold bg-white p-1 sm:h-56 sm:w-56" />}
+        {qr && state.phase === "lobby" && <img src={qr} alt="رمز QR للدخول إلى المسابقة" className="mx-auto h-48 w-48 rounded-2xl border-4 border-r-gold bg-white p-1 sm:h-56 sm:w-56" />}
       </section>
 
-      {cfg.mode === "section" && (
-        <section className="grid grid-cols-2 gap-3">
-          {[0, 1].map((g) => (
-            <div key={g} className="card p-5 text-center">
-              <p className="font-black text-r-deep">{g === 0 ? "🟢" : "🟡"} {groupName(cfg, g)}</p>
-              <p className="text-5xl font-black text-r-green">{teams[g]}</p>
-              <p className="text-xs font-bold text-slate-500">{done.filter((p) => p.group === g).length} طالب أنهى • {plays.filter((p) => p.group === g && !p.done).length} يلعب الآن</p>
-            </div>
-          ))}
+      {/* LOBBY */}
+      {state.phase === "lobby" && (
+        <section className="card p-6 text-center">
+          <h2 className="text-xl font-black text-r-deep">👥 غرفة الانتظار — انضم {roundPlays.length} {cfg.mode === "pvp" ? "متسابق" : "طالب"}</h2>
+          {cfg.mode === "pvp" && roundPlays.length > 2 && <p className="mt-1 text-sm font-bold text-amber-700">تنبيه: مسابقة «طالب ضد طالب» مخصصة لطالبين، وقد انضم {roundPlays.length}.</p>}
+          <div className="mt-4 flex min-h-12 flex-wrap justify-center gap-2">
+            {roundPlays.map((p) => <span key={p.pid} className="animate-pop rounded-full border-2 border-emerald-200 bg-r-mint px-4 py-1.5 font-black text-r-deep">🙋 {p.name}</span>)}
+            {!roundPlays.length && <p className="font-bold text-slate-400">بانتظار انضمام الطلاب من أجهزتهم... ⏳</p>}
+          </div>
+          <div className="mt-6 flex flex-wrap justify-center gap-3">
+            <button className="btn-primary px-12 py-4 text-xl" disabled={!roundPlays.length || starting || status !== "live"} onClick={start}>{starting ? "⏳ جارٍ البدء..." : "▶️ ابدأ السباق للجميع"}</button>
+            <button className="btn-ghost" onClick={() => nav("/teacher")}>→ لوحة المعلم</button>
+          </div>
         </section>
       )}
 
-      <section className="card p-6">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-xl font-black text-r-deep">📱 المتسابقون ({plays.length}) — أنهى {done.length}</h2>
-          <div className="flex gap-2">
-            <button className="btn-gold" disabled={!done.length} onClick={() => { setFinal(true); sfx.win(); }}>🏁 إعلان النتائج</button>
+      {/* RUNNING */}
+      {state.phase === "running" && clock && (
+        <section className="card p-6">
+          {clock.phase === "countdown" ? (
+            <div className="py-8 text-center"><p className="text-xl font-black text-slate-500">يبدأ السباق خلال</p><p key={clock.count} className="animate-pop text-9xl font-black text-r-green">{clock.count}</p></div>
+          ) : clock.phase === "over" ? (
+            <div className="py-8 text-center">
+              <div className="text-6xl">🏁</div>
+              <h2 className="mt-2 text-2xl font-black text-r-deep">انتهى الوقت — جارٍ جمع الإجابات ({doneCount}/{roundPlays.length})</h2>
+              <p className="font-bold text-slate-500">تظهر النتائج تلقائياً عند وصول إجابات جميع الطلاب</p>
+            </div>
+          ) : (
+            <QuestionCard q={qs[clock.q]} clock={clock} cfg={cfg} index={clock.q} />
+          )}
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-emerald-100 pt-4">
+            <span className="font-black text-r-deep">👥 المتسابقون: {roundPlays.length} • أنهى: {doneCount}</span>
+            <button className="btn-gold" onClick={announce}>🏁 إعلان النتائج الآن</button>
+          </div>
+        </section>
+      )}
+
+      {/* RESULTS */}
+      {state.phase === "results" && (
+        <section className="card p-6">
+          <Confetti count={70} />
+          <h2 className="mb-6 text-center text-3xl font-black text-r-deep">🏆 النتائج النهائية — الجولة {state.round}</h2>
+          <Podium board={board} />
+          <div className="mt-6 flex flex-wrap justify-center gap-3">
+            <button className="btn-gold" onClick={() => setReport(true)}>📄 تقرير النتائج PDF</button>
+            <button className="btn-primary" onClick={newRound}>🔄 جولة جديدة</button>
             <button className="btn-ghost" onClick={() => nav("/teacher")}>→ لوحة المعلم</button>
           </div>
-        </div>
-        {!plays.length && <p className="p-6 text-center font-bold text-slate-400">بانتظار انضمام الطلاب من أجهزتهم... ⏳</p>}
-        <div className="grid gap-2 sm:grid-cols-2">
-          {plays.map((p, i) => (
-            <div key={p.pid} className={`flex items-center gap-3 rounded-2xl border-2 p-3 ${p.done ? "border-emerald-200 bg-emerald-50/60" : "border-amber-200 bg-amber-50/60"}`}>
-              <span className="text-2xl">{p.done ? ["🥇", "🥈", "🥉"][i] ?? "✅" : "⏳"}</span>
-              <div className="flex-1"><p className="font-black text-r-deep">{p.name}</p><p className="text-xs font-bold text-slate-500">{cfg.mode === "section" ? groupName(cfg, p.group) + " • " : ""}{p.done ? `${p.correct}/${p.total} صحيحة` : "يلعب الآن..."}</p></div>
-              <span className="text-2xl font-black text-r-gold-dark">{p.done ? p.score : "—"}</span>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {final && (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-black/55 p-4" onClick={() => setFinal(false)}>
-          <Confetti />
-          <div className="card animate-pop max-w-lg p-8 text-center" onClick={(e) => e.stopPropagation()}>
-            <div className="text-7xl">🏆</div>
-            <h2 className="mt-2 text-3xl font-black text-r-deep">{winner ? `الفائز: ${winner} 🎉` : "تعادل! أحسنتم جميعاً 🤝"}</h2>
-            {cfg.mode === "section" ? <p className="mt-2 text-xl font-bold text-slate-600">{groupName(cfg, 0)}: {teams[0]} — {groupName(cfg, 1)}: {teams[1]}</p>
-              : <ol className="mt-3 space-y-1">{done.slice(0, 3).map((p, i) => <li key={p.pid} className="font-black text-r-deep">{["🥇", "🥈", "🥉"][i]} {p.name} — {p.score}</li>)}</ol>}
-            <button className="btn-primary mt-5" onClick={() => setFinal(false)}>إغلاق</button>
-          </div>
-        </div>
+        </section>
       )}
+
+      {report && (() => {
+        const ranked = board.top;
+        const avg = ranked.length ? Math.round(ranked.reduce((a, r) => a + r[2], 0) / ranked.length) : 0;
+        const acc = ranked.length ? Math.round((ranked.reduce((a, r) => a + r[3], 0) / (ranked.length * cfg.count)) * 100) : 0;
+        return (
+          <PrintSheet title={`تقرير نتائج المسابقة: ${title}`} subtitle={`الرمز ${code} • الجولة ${state.round} • ${modeLabel(cfg)} • ${sectionLabel(cfg.section)} • ${cfg.count} أسئلة • ${cfg.time} ث لكل سؤال`} onClose={() => setReport(false)}>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+              <StatBox label="المشاركون" value={ranked.length + board.dnf.length} />
+              <StatBox label="أنهوا السباق" value={ranked.length} />
+              <StatBox label="متوسط النقاط" value={avg} />
+              <StatBox label="متوسط الإجابات الصحيحة" value={`${acc}%`} />
+              <StatBox label="المركز الأول" value={ranked[0]?.[1] ?? "—"} />
+            </div>
+            <h2 className="mb-2 mt-6 text-lg font-black text-r-deep">🏅 الثلاثة الأوائل</h2>
+            <div className="grid grid-cols-3 gap-3">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="rounded-2xl border-2 border-r-gold/50 bg-r-sand p-3 text-center">
+                  <div className="text-3xl">{["🥇", "🥈", "🥉"][i]}</div>
+                  <p className="font-black text-r-deep">{ranked[i]?.[1] ?? "—"}</p>
+                  <p className="text-sm font-bold text-r-gold-dark">{ranked[i] ? `${ranked[i][2]} نقطة • ${ranked[i][3]}/${cfg.count}` : ""}</p>
+                </div>
+              ))}
+            </div>
+            <h2 className="mb-2 mt-6 text-lg font-black text-r-deep">ترتيب جميع المشاركين</h2>
+            <table className="w-full border-collapse text-sm">
+              <thead><tr>{["الترتيب", "اسم المشارك", "الإجابات الصحيحة", "نسبة الصواب", "النقاط"].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
+              <tbody>
+                {ranked.map((r, i) => (
+                  <tr key={r[0]} className="font-bold even:bg-r-mint/30">
+                    <td className={td}>{["🥇", "🥈", "🥉"][i] ?? i + 1}</td><td className={`${td} text-right`}>{r[1]}</td>
+                    <td className={td}>{r[3]} / {cfg.count}</td><td className={td}>{Math.round((r[3] / cfg.count) * 100)}%</td><td className={td}>{r[2]}</td>
+                  </tr>
+                ))}
+                {board.dnf.map((d) => <tr key={d[0]} className="font-bold text-slate-400"><td className={td}>—</td><td className={`${td} text-right`}>{d[1]}</td><td className={td} colSpan={3}>لم يُكمل</td></tr>)}
+              </tbody>
+            </table>
+            <p className="mt-3 text-xs font-bold text-slate-500">طريقة الاحتساب: 10 نقاط لكل إجابة صحيحة + الثواني المتبقية لحظة الإجابة. السباق متزامن لجميع الطلاب.</p>
+          </PrintSheet>
+        );
+      })()}
     </div>
   );
 }
