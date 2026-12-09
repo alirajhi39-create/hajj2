@@ -1,6 +1,6 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { Station } from "../data";
-import { sfx, speak } from "../sound";
+import { sfx, speak, onVoiceChange, currentVoice } from "../sound";
 import { shuffleQ } from "../utils/shuffle";
 
 export type DoneFn = (points: number, correct: number, total: number) => void;
@@ -16,8 +16,18 @@ export function Feedback({ ok, children }: { ok: boolean; children: ReactNode })
   );
 }
 
-export function ListenBtn({ text, k }: { text: string; k: string }) {
-  return <button className="btn-ghost px-3 py-1.5 text-sm" onClick={() => speak(text, k)}>🔊 استماع</button>;
+export function useVoiceKey() {
+  const [k, setK] = useState(currentVoice());
+  useEffect(() => onVoiceChange(setK), []);
+  return k;
+}
+export function ListenBtn({ text, k, compact }: { text: string; k: string; compact?: boolean }) {
+  const playing = useVoiceKey() === k;
+  return (
+    <button className={`btn-ghost shrink-0 px-3 py-1.5 text-sm ${playing ? "animate-pulse border-r-gold bg-r-gold/20" : ""}`} onClick={() => speak(text, k)} title={playing ? "إيقاف" : "استماع"}>
+      {playing ? "⏹ إيقاف" : compact ? "🔊" : "🔊 استماع"}
+    </button>
+  );
 }
 
 function shuffle<T>(a: T[], avoidSame = true): T[] {

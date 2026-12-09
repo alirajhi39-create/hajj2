@@ -32,7 +32,7 @@ export function PrintSheet({ title, subtitle, onClose, children, landscape }: { 
         <div className="mt-4">{children}</div>
         <div className="mt-10 grid grid-cols-2 gap-8 text-sm font-bold text-slate-600">
           <p className="border-t-2 border-slate-300 pt-2">معلم المادة: {settings.teacher}</p>
-          <p className="border-t-2 border-slate-300 pt-2">التوقيع: ...................................</p>
+          <div className="border-t-2 border-slate-300 pt-2">التوقيع: {settings.signature ? <img src={settings.signature} alt="التوقيع" className="mr-2 inline-block max-h-14 max-w-[10rem] align-middle" style={{ mixBlendMode: "multiply" }} /> : "..................................."}</div>
         </div>
       </div>
     </div>,

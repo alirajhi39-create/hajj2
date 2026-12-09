@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { STATIONS, LESSON } from "./data";
 import { publish, TOPIC_PROGRESS, TOPIC_ROSTER, TOPIC_COMP, encodeComp, decodeComp, sendRace, type RemoteMsg, type SyncStatus } from "./sync";
+import { idbAll, idbSet } from "./idb";
 
 export type StationResult = { points: number; correct: number; total: number; attempts: number; done: boolean; at: number };
 export type Student = {
@@ -20,6 +21,8 @@ export type Settings = {
   sectionA: string; sectionB: string; password: string;
   sfx: boolean; tts: boolean; volume: number; rate: number; quizTime: number;
   pwV2?: boolean;
+  signature?: string; // local, good quality
+  signatureSmall?: string; // compact copy sent to student devices
 };
 export type Competition = {
   code: string; name: string; mode: "pvp" | "section"; section: "أ" | "ب";
@@ -120,6 +123,14 @@ function publishRoster() {
     publish(TOPIC_ROSTER, { k: "roster", at: Date.now(), list: state.students.map((x) => [x.id, x.name, x.section]), deleted: Object.keys(state.deleted) }, "roster");
   }, 2500);
 }
+const SCHOOL_KEYS = ["school", "grade", "subject", "teacher", "sectionA", "sectionB"] as const;
+function publishSchool() {
+  const st = state.settings;
+  const info: Record<string, string> = {};
+  SCHOOL_KEYS.forEach((k) => { info[k] = st[k]; });
+  publish(TOPIC_ROSTER, { k: "school", at: Date.now(), info, sig: st.signatureSmall ?? "" }, "school");
+  try { localStorage.setItem("hajj-school-pub", String(Date.now())); } catch { /* */ }
+}
 window.addEventListener("pagehide", () => Object.keys(timers).forEach((id) => { clearTimeout(timers[id]); sendStudent(id); }));
 
 export const actions = {
@@ -178,7 +189,15 @@ export const actions = {
   resetStudent(id: string) { actions.updateStudent(id, () => ({ results: {}, final: undefined, current: 0, startedAt: undefined, finishedAt: undefined, lastActivity: Date.now() })); },
   deleteStudent(id: string) { set((s) => ({ students: s.students.filter((x) => x.id !== id), deleted: { ...s.deleted, [id]: Date.now() }, currentId: s.currentId === id ? null : s.currentId })); publishRoster(); },
   publishRoster() { publishRoster(); },
-  saveSettings(p: Partial<Settings>) { set((s) => ({ settings: { ...s.settings, ...p } })); },
+  saveSettings(p: Partial<Settings>) {
+    set((s) => ({ settings: { ...s.settings, ...p } }));
+    if (state.teacherAuthed) publishSchool();
+  },
+  /** teacher dashboard opened: re-share roster + school info if the 12h server cache may have expired */
+  refreshShared() {
+    const last = Number(localStorage.getItem("hajj-school-pub") || 0);
+    if (Date.now() - last > 6 * 3600 * 1000) { publishSchool(); publishRoster(); }
+  },
   toggleMute() { set((s) => ({ muted: !s.muted })); },
   setTeacher(v: boolean) { set({ teacherAuthed: v }); },
   createCompetition(c: Omit<Competition, "code" | "createdAt" | "plays">) {
@@ -230,6 +249,10 @@ export const actions = {
       if (state.competitions.some((c) => c.code === m.code)) return;
       const cfg = decodeComp(m.code);
       if (cfg) set((s) => ({ competitions: [{ code: m.code as string, name: String(m.name ?? "مسابقة"), mode: cfg.mode, section: cfg.section, count: cfg.count, time: cfg.time, createdAt: Number(m.at) || Date.now(), plays: [] }, ...s.competitions].slice(0, 30) }));
+    } else if (m.k === "school" && m.info && !state.teacherAuthed) {
+      const info = m.info as Partial<Settings>;
+      const sig = typeof m.sig === "string" ? m.sig : "";
+      set((s) => ({ settings: { ...s.settings, ...info, signature: sig || undefined, signatureSmall: sig || undefined } }));
     } else if (m.k === "roster" && Array.isArray(m.list)) {
       // student devices: learn class list from teacher
       const del = (m.deleted as string[] | undefined) ?? [];
@@ -248,12 +271,27 @@ export const actions = {
   reload() { const authed = state.teacherAuthed; const sync = state.sync; state = { ...load(), teacherAuthed: authed, sync }; listeners.forEach((l) => l()); },
 };
 
-/* ---------- custom audio storage (separate key) ---------- */
-export function getAudioMap(): Record<string, string> {
-  try { return JSON.parse(localStorage.getItem(AUDIO_KEY) || "{}"); } catch { return {}; }
-}
-export function setAudio(key: string, dataUrl: string | null): boolean {
-  const m = getAudioMap();
-  if (dataUrl) m[key] = dataUrl; else delete m[key];
-  try { localStorage.setItem(AUDIO_KEY, JSON.stringify(m)); return true; } catch { return false; }
+/* ---------- custom audio storage (IndexedDB, cached in memory for instant playback) ---------- */
+let audioCache: Record<string, string> = {};
+export const audioReady: Promise<void> = (async () => {
+  try {
+    const all = await idbAll();
+    audioCache = Object.fromEntries(Object.entries(all).filter(([k, v]) => k.startsWith("audio:") && typeof v === "string").map(([k, v]) => [k.slice(6), v as string]));
+    // migrate old localStorage audio (if any) then free that space
+    const old = localStorage.getItem(AUDIO_KEY);
+    if (old) {
+      const m = JSON.parse(old) as Record<string, string>;
+      for (const [k, v] of Object.entries(m)) { if (!audioCache[k]) { await idbSet(`audio:${k}`, v); audioCache[k] = v; } }
+      localStorage.removeItem(AUDIO_KEY);
+    }
+  } catch { /* IndexedDB unavailable */ }
+})();
+export function getAudioMap(): Record<string, string> { return audioCache; }
+export async function setAudio(key: string, dataUrl: string | null): Promise<boolean> {
+  try {
+    await idbSet(`audio:${key}`, dataUrl);
+    if (dataUrl) audioCache = { ...audioCache, [key]: dataUrl };
+    else { const { [key]: _x, ...rest } = audioCache; void _x; audioCache = rest; }
+    return true;
+  } catch { return false; }
 }

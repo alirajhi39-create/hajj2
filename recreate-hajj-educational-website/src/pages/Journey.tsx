@@ -65,6 +65,7 @@ export default function Journey() {
   const res = st.results[station.id];
 
   const onDone = (points: number, correct: number, total: number) => {
+    stopSpeak();
     if (!res?.done) actions.completeStation(st.id, station.id, points, correct, total);
     sfx.win();
     setCelebrate({ pts: res?.done ? res.points : points, id: station.id });

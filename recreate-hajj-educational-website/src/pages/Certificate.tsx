@@ -40,7 +40,11 @@ export function CertificateCard({ st, settings }: { st: Student; settings: Setti
             </div>
             <div>
               <p className="text-xs text-slate-400">معلم المادة</p>
-              <p className="ayah text-2xl italic text-r-green">{settings.teacher}</p>
+              <div className="flex h-16 items-end justify-center">
+                {settings.signature
+                  ? <img src={settings.signature} alt="توقيع المعلم" className="max-h-16 max-w-[11rem] object-contain" style={{ mixBlendMode: "multiply" }} />
+                  : <p className="ayah text-2xl italic text-r-green">{settings.teacher}</p>}
+              </div>
               <p className="border-t-2 border-r-gold/40 pt-1 font-black text-r-deep">التوقيع: {settings.teacher}</p>
             </div>
           </div>

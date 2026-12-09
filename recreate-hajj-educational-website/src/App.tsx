@@ -16,11 +16,12 @@ export default function App() {
   // Teacher device: live subscription to all student devices
   useEffect(() => {
     if (!teacher) return;
+    actions.refreshShared();
     return subscribe([TOPIC_PROGRESS, TOPIC_COMP], actions.handleRemote, actions.setSync);
   }, [teacher]);
   // Every device: learn the class roster once on load
   useEffect(() => {
-    import("./sync").then(({ pull }) => pull([TOPIC_ROSTER]).then((ms) => { const r = ms.filter((m) => m.k === "roster").pop(); if (r) actions.handleRemote(r); }).catch(() => {}));
+    import("./sync").then(({ pull }) => pull([TOPIC_ROSTER]).then((ms) => { const r = ms.filter((m) => m.k === "roster").pop(); if (r) actions.handleRemote(r); const sc = ms.filter((m) => m.k === "school").pop(); if (sc) actions.handleRemote(sc); }).catch(() => {}));
   }, []);
   let page;
   if (route.startsWith("/student")) page = <StudentLogin />;

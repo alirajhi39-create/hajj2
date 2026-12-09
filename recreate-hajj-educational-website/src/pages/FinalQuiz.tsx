@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { nav, Confetti } from "../components/common";
 import { FINAL_QUIZ } from "../data";
 import { useStore, actions, isFinished } from "../store";
-import { sfx, speak } from "../sound";
+import { sfx, stopSpeak } from "../sound";
+import { ListenBtn } from "../components/activities";
 import { shuffleQ } from "../utils/shuffle";
 
 export default function FinalQuiz() {
@@ -21,7 +22,7 @@ export default function FinalQuiz() {
 
   const submit = () => {
     if (ans.some((a) => a < 0)) { setErr("أجب عن جميع الأسئلة أولاً ✍️"); sfx.wrong(); return; }
-    setSubmitted(true); setErr("");
+    stopSpeak(); setSubmitted(true); setErr("");
     actions.saveFinal(st.id, score, FINAL_QUIZ.length, ans);
     score >= 4 ? sfx.win() : sfx.correct();
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -56,7 +57,7 @@ export default function FinalQuiz() {
             <div key={qi} className="rounded-2xl border-2 border-emerald-100 bg-white p-4">
               <div className="mb-3 flex items-start justify-between gap-2">
                 <h3 className="text-lg font-black text-r-deep"><span className="ml-2 inline-grid h-8 w-8 place-items-center rounded-full bg-r-gold text-base text-r-deep">{qi + 1}</span>{q.q}</h3>
-                <button className="btn-ghost shrink-0 px-3 py-1.5 text-sm" onClick={() => speak(`${q.q} ${q.options.join("، ")}`, `final-q${qi}`)}>🔊</button>
+                <ListenBtn compact text={`${q.q} ${q.options.join("، ")}`} k={`final-q${qi}`} />
               </div>
               <div className="grid gap-2">
                 {q.options.map((o, oi) => {

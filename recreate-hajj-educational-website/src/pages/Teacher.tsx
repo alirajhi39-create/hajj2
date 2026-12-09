@@ -3,8 +3,11 @@ import { createPortal } from "react-dom";
 import { nav, Modal, fmtTime, fmtDate } from "../components/common";
 import { STATIONS, STRATEGIES, TOTAL_POINTS, LESSON, FINAL_QUIZ } from "../data";
 import { PrintSheet, StatBox, th, td } from "../components/PrintSheet";
+import { audioReady } from "../store";
+import { prepareSignature } from "../utils/image";
 import { useStore, actions, totalPoints, doneCount, progressPct, isFinished, sectionLabel, getAudioMap, setAudio, type Student, type Settings } from "../store";
-import { sfx, speak } from "../sound";
+import { sfx, speak, previewAudio, stopSpeak } from "../sound";
+import { useVoiceKey } from "../components/activities";
 import { pull, TOPIC_PROGRESS, TOPIC_COMP, COUNTS, TIMES } from "../sync";
 import { CertificateCard } from "./Certificate";
 
@@ -132,11 +135,23 @@ function DrawModal({ open, onClose, students }: { open: boolean; onClose: () => 
 /* ======================= AUDIO ROW ======================= */
 function AudioRow({ k, label }: { k: string; label: string }) {
   const [has, setHas] = useState(() => !!getAudioMap()[k]);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { audioReady.then(() => setHas(!!getAudioMap()[k])); }, [k]);
   const [rec, setRec] = useState<MediaRecorder | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const playingKey = useVoiceKey();
   const save = (blob: Blob) => {
     const r = new FileReader();
-    r.onload = () => { const ok = setAudio(k, r.result as string); if (!ok) alert("حجم الملف كبير جداً للتخزين في المتصفح، جرّب ملفاً أقصر."); setHas(ok); };
+    if (blob.size > 25 * 1024 * 1024) { alert("حجم الملف أكبر من 25 ميجابايت، اختر ملفاً أصغر."); return; }
+    setBusy(true);
+    r.onload = async () => {
+      stopSpeak();
+      const ok = await setAudio(k, r.result as string);
+      setBusy(false);
+      if (!ok) alert("تعذّر حفظ الملف في المتصفح. تأكد من عدم استخدام التصفح الخاص (Incognito) ثم حاول مرة أخرى.");
+      setHas(ok || !!getAudioMap()[k]);
+    };
+    r.onerror = () => { setBusy(false); alert("تعذّرت قراءة الملف الصوتي."); };
     r.readAsDataURL(blob);
   };
   const record = async () => {
@@ -152,12 +167,12 @@ function AudioRow({ k, label }: { k: string; label: string }) {
   };
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-emerald-100 bg-white p-3">
-      <span className="flex-1 text-sm font-black text-r-deep">{label} {has && <span className="text-emerald-600">✓ مخصص</span>}</span>
+      <span className="flex-1 text-sm font-black text-r-deep">{label} {busy ? <span className="text-amber-600">⏳ جارٍ الحفظ...</span> : has && <span className="text-emerald-600">✓ مخصص</span>}</span>
       <input ref={fileRef} type="file" accept="audio/*" className="hidden" onChange={(e) => e.target.files?.[0] && save(e.target.files[0])} />
       <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => fileRef.current?.click()}>📁 رفع ملف</button>
       <button className={`${rec ? "btn-red animate-pulse" : "btn-ghost"} px-3 py-1.5 text-xs`} onClick={record}>{rec ? "⏹ إيقاف" : "🎙️ تسجيل"}</button>
-      {has && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => { const a = new Audio(getAudioMap()[k]); a.play(); }}>▶️</button>}
-      {has && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => { setAudio(k, null); setHas(false); }}>🗑️</button>}
+      {has && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => previewAudio(getAudioMap()[k], `preview:${k}`)}>{playingKey === `preview:${k}` ? "⏹" : "▶️"}</button>}
+      {has && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={async () => { stopSpeak(); await setAudio(k, null); setHas(false); }}>🗑️</button>}
     </div>
   );
 }
@@ -196,12 +211,49 @@ function SettingsPanel() {
           {field("school", "اسم المدرسة")}{field("grade", "الصف")}{field("subject", "المادة")}{field("teacher", "اسم المعلم (يظهر في الشهادة)")}
           {field("sectionA", "اسم الشعبة الأولى")}{field("sectionB", "اسم الشعبة الثانية")}{field("password", "الرمز السري للمعلم", "password")}
         </div>
+        <SignatureUpload />
       </div>
       <div className="flex flex-wrap gap-3">
         <button className="btn-primary" onClick={() => { actions.saveSettings({ ...f, volume: +f.volume, rate: +f.rate, quizTime: +f.quizTime }); setSaved(true); sfx.correct(); setTimeout(() => setSaved(false), 2000); }}>💾 حفظ جميع الإعدادات</button>
         <button className="btn-ghost" onClick={() => sfx.test()}>🔔 تجربة الصوت</button>
         {saved && <span className="animate-pop self-center font-black text-emerald-700">✓ تم الحفظ</span>}
       </div>
+    </div>
+  );
+}
+
+/* ======================= SIGNATURE ======================= */
+function SignatureUpload() {
+  const settings = useStore((s) => s.settings);
+  const ref = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+  const onFile = async (f?: File) => {
+    if (!f) return;
+    if (!f.type.startsWith("image/")) { setMsg("⚠️ اختر ملف صورة (PNG أو JPG)"); return; }
+    setBusy(true); setMsg("");
+    try {
+      const { full, small } = await prepareSignature(f);
+      actions.saveSettings({ signature: full, signatureSmall: small || undefined });
+      setMsg(small ? "✓ تم حفظ التوقيع وإرساله لأجهزة الطلاب" : "✓ تم حفظ التوقيع (يظهر في شهادات جهاز المعلم)");
+      sfx.correct();
+    } catch { setMsg("⚠️ تعذّرت قراءة الصورة"); }
+    setBusy(false);
+    if (ref.current) ref.current.value = "";
+  };
+  return (
+    <div className="mt-4 rounded-2xl border-2 border-dashed border-r-gold/50 bg-r-sand/60 p-4">
+      <p className="mb-1 font-black text-r-deep">✍️ صورة توقيع المعلم (تظهر على الشهادة)</p>
+      <p className="mb-3 text-xs font-bold text-slate-500">صوّر توقيعك بقلم داكن على ورقة بيضاء. يتم قص الهوامش وتنظيف الخلفية تلقائياً.</p>
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="grid h-24 w-64 place-items-center overflow-hidden rounded-xl border-2 border-emerald-100 bg-[#fffaf0]">
+          {settings.signature ? <img src={settings.signature} alt="توقيع المعلم" className="max-h-20 max-w-[15rem] object-contain" style={{ mixBlendMode: "multiply" }} /> : <span className="text-sm font-bold text-slate-400">لا يوجد توقيع</span>}
+        </div>
+        <input ref={ref} type="file" accept="image/*" className="hidden" onChange={(e) => onFile(e.target.files?.[0])} />
+        <button className="btn-ghost px-4 py-2 text-sm" disabled={busy} onClick={() => ref.current?.click()}>{busy ? "⏳ جارٍ المعالجة..." : settings.signature ? "🔄 تغيير التوقيع" : "📁 رفع صورة التوقيع"}</button>
+        {settings.signature && <button className="btn-ghost px-4 py-2 text-sm" onClick={() => { actions.saveSettings({ signature: undefined, signatureSmall: undefined }); setMsg("تم حذف التوقيع"); }}>🗑️ حذف</button>}
+      </div>
+      {msg && <p className="mt-2 text-sm font-black text-emerald-700">{msg}</p>}
     </div>
   );
 }
