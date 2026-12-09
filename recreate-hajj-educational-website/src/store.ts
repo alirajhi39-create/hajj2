@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import { STATIONS, LESSON } from "./data";
 import { publish, TOPIC_PROGRESS, TOPIC_ROSTER, TOPIC_COMP, encodeComp, decodeComp, sendRace, type RemoteMsg, type SyncStatus } from "./sync";
 import { idbAll, idbSet } from "./idb";
+import { uploadAudioPack, latestAudioPack, downloadAudioPack } from "./sync";
 
 export type StationResult = { points: number; correct: number; total: number; attempts: number; done: boolean; at: number };
 export type Student = {
@@ -294,4 +295,51 @@ export async function setAudio(key: string, dataUrl: string | null): Promise<boo
     else { const { [key]: _x, ...rest } = audioCache; void _x; audioCache = rest; }
     return true;
   } catch { return false; }
+}
+
+/* ---------- distribute teacher audio to student devices ---------- */
+const PACK_V = "hajj-audio-pack-v";
+const SHARED_AT = "hajj-audio-shared-at";
+export type AudioShareStatus = { state: "idle" | "uploading" | "ok" | "error" | "toolarge"; at?: number; size?: number; count?: number };
+let shareStatus: AudioShareStatus = (() => { const at = Number(localStorage.getItem(SHARED_AT) || 0); return at ? { state: "ok", at } : { state: "idle" }; })();
+const shareListeners = new Set<(s: AudioShareStatus) => void>();
+const setShare = (s: AudioShareStatus) => { shareStatus = s; shareListeners.forEach((l) => l(s)); };
+export const onShareStatus = (l: (s: AudioShareStatus) => void) => { shareListeners.add(l); l(shareStatus); return () => { shareListeners.delete(l); }; };
+
+let shareTimer: ReturnType<typeof setTimeout> | undefined;
+/** Teacher: upload all custom sounds as one pack (debounced). */
+export function shareAudio(delay = 2500) {
+  clearTimeout(shareTimer);
+  shareTimer = setTimeout(async () => {
+    await audioReady;
+    const map = getAudioMap();
+    setShare({ state: "uploading", count: Object.keys(map).length });
+    const r = await uploadAudioPack(map);
+    if (r.ok) { localStorage.setItem(SHARED_AT, String(Date.now())); localStorage.setItem(PACK_V, String(r.v)); setShare({ state: "ok", at: Date.now(), size: r.size, count: Object.keys(map).length }); }
+    else setShare({ state: r.size > 14.5 * 1024 * 1024 ? "toolarge" : "error", size: r.size });
+  }, delay);
+}
+/** Teacher dashboard open: keep the pack alive on the server (attachments expire after ~3h). */
+export async function keepAudioShared() {
+  await audioReady;
+  const at = Number(localStorage.getItem(SHARED_AT) || 0);
+  if (Object.keys(getAudioMap()).length && Date.now() - at > 2.5 * 3600 * 1000) shareAudio(500);
+}
+
+let pulling = false;
+/** Student devices: download the newest pack once and keep it permanently in IndexedDB. */
+export async function pullTeacherAudio() {
+  if (pulling || state.teacherAuthed) return;
+  pulling = true;
+  try {
+    await audioReady;
+    const latest = await latestAudioPack();
+    const have = Number(localStorage.getItem(PACK_V) || 0);
+    if (!latest || latest.v <= have) return;
+    const pack = await downloadAudioPack(latest.url);
+    if (!pack || typeof pack.audio !== "object") return;
+    for (const k of Object.keys(getAudioMap())) if (!(k in pack.audio)) await setAudio(k, null);
+    for (const [k, v] of Object.entries(pack.audio)) if (getAudioMap()[k] !== v) await setAudio(k, v);
+    localStorage.setItem(PACK_V, String(pack.v || latest.v));
+  } catch { /* offline */ } finally { pulling = false; }
 }

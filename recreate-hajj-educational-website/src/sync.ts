@@ -134,3 +134,40 @@ export function sendRace(code: string, msg: RemoteMsg) {
 /* race timing (seconds) */
 export const RACE_COUNTDOWN = 4;
 export const RACE_REVEAL = 3;
+
+/* ---------- teacher audio pack (one attachment containing all uploaded sounds) ---------- */
+export const TOPIC_AUDIO = `${NS}-audio`;
+export const AUDIO_PACK_LIMIT = 14.5 * 1024 * 1024;
+export async function uploadAudioPack(map: Record<string, string>): Promise<{ ok: boolean; size: number; v: number }> {
+  const v = Date.now();
+  const body = JSON.stringify({ v, audio: map });
+  const size = new Blob([body]).size;
+  if (size > AUDIO_PACK_LIMIT) return { ok: false, size, v };
+  try {
+    const r = await fetch(`${BASE}/${TOPIC_AUDIO}`, {
+      method: "PUT",
+      body,
+      headers: { Filename: `audio-pack-${v}.json`, Message: JSON.stringify({ k: "audiopack", v, n: Object.keys(map).length }) },
+    });
+    return { ok: r.ok, size, v };
+  } catch { return { ok: false, size, v }; }
+}
+/** Latest available pack on the server (attachments live ~3h, messages ~12h). */
+export async function latestAudioPack(): Promise<{ v: number; url: string; expires: number } | null> {
+  const r = await fetch(`${BASE}/${TOPIC_AUDIO}/json?poll=1&since=all`);
+  if (!r.ok) return null;
+  let best: { v: number; url: string; expires: number } | null = null;
+  (await r.text()).split("\n").filter(Boolean).forEach((line) => {
+    try {
+      const ev = JSON.parse(line);
+      const m = JSON.parse(ev.message || "{}");
+      if (m.k !== "audiopack" || !ev.attachment?.url) return;
+      if (ev.attachment.expires && ev.attachment.expires * 1000 < Date.now()) return;
+      if (!best || m.v > best.v) best = { v: m.v, url: ev.attachment.url, expires: (ev.attachment.expires ?? 0) * 1000 };
+    } catch { /* */ }
+  });
+  return best;
+}
+export async function downloadAudioPack(url: string): Promise<{ v: number; audio: Record<string, string> } | null> {
+  try { const r = await fetch(url); if (!r.ok) return null; return await r.json(); } catch { return null; }
+}

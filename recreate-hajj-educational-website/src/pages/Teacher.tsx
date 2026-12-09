@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { nav, Modal, fmtTime, fmtDate } from "../components/common";
 import { STATIONS, STRATEGIES, TOTAL_POINTS, LESSON, FINAL_QUIZ } from "../data";
 import { PrintSheet, StatBox, th, td } from "../components/PrintSheet";
-import { audioReady } from "../store";
+import { audioReady, shareAudio, keepAudioShared, onShareStatus, type AudioShareStatus } from "../store";
 import { prepareSignature } from "../utils/image";
 import { useStore, actions, totalPoints, doneCount, progressPct, isFinished, sectionLabel, getAudioMap, setAudio, type Student, type Settings } from "../store";
 import { sfx, speak, previewAudio, stopSpeak } from "../sound";
@@ -150,6 +150,7 @@ function AudioRow({ k, label }: { k: string; label: string }) {
       setBusy(false);
       if (!ok) alert("تعذّر حفظ الملف في المتصفح. تأكد من عدم استخدام التصفح الخاص (Incognito) ثم حاول مرة أخرى.");
       setHas(ok || !!getAudioMap()[k]);
+      if (ok) shareAudio();
     };
     r.onerror = () => { setBusy(false); alert("تعذّرت قراءة الملف الصوتي."); };
     r.readAsDataURL(blob);
@@ -172,7 +173,7 @@ function AudioRow({ k, label }: { k: string; label: string }) {
       <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => fileRef.current?.click()}>📁 رفع ملف</button>
       <button className={`${rec ? "btn-red animate-pulse" : "btn-ghost"} px-3 py-1.5 text-xs`} onClick={record}>{rec ? "⏹ إيقاف" : "🎙️ تسجيل"}</button>
       {has && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => previewAudio(getAudioMap()[k], `preview:${k}`)}>{playingKey === `preview:${k}` ? "⏹" : "▶️"}</button>}
-      {has && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={async () => { stopSpeak(); await setAudio(k, null); setHas(false); }}>🗑️</button>}
+      {has && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={async () => { stopSpeak(); await setAudio(k, null); setHas(false); shareAudio(); }}>🗑️</button>}
     </div>
   );
 }
@@ -218,6 +219,28 @@ function SettingsPanel() {
         <button className="btn-ghost" onClick={() => sfx.test()}>🔔 تجربة الصوت</button>
         {saved && <span className="animate-pop self-center font-black text-emerald-700">✓ تم الحفظ</span>}
       </div>
+    </div>
+  );
+}
+
+/* ======================= AUDIO SHARE STATUS ======================= */
+function AudioShareBar() {
+  const [st, setSt] = useState<AudioShareStatus>({ state: "idle" });
+  useEffect(() => onShareStatus(setSt), []);
+  useEffect(() => { keepAudioShared(); const t = setInterval(keepAudioShared, 20 * 60 * 1000); return () => clearInterval(t); }, []);
+  const mb = (n?: number) => (n ? `${(n / 1024 / 1024).toFixed(1)} م.ب` : "");
+  const label =
+    st.state === "uploading" ? `⏳ جارٍ إرسال الأصوات (${st.count ?? 0}) إلى أجهزة الطلاب...` :
+    st.state === "ok" ? `🟢 الأصوات متاحة لأجهزة الطلاب — آخر إرسال ${st.at ? new Date(st.at).toLocaleTimeString("ar-SA", { hour: "2-digit", minute: "2-digit" }) : ""} ${mb(st.size)}` :
+    st.state === "toolarge" ? `🔴 حجم الأصوات ${mb(st.size)} أكبر من الحد (14.5 م.ب) — احذف أو اختصر بعض الملفات` :
+    st.state === "error" ? "🔴 تعذّر الإرسال — تحقق من الإنترنت ثم اضغط «إرسال الآن»" : "⚪ لم تُرسل الأصوات بعد";
+  return (
+    <div className={`mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 p-3 ${st.state === "ok" ? "border-emerald-200 bg-emerald-50" : st.state === "uploading" ? "border-amber-200 bg-amber-50" : st.state === "idle" ? "border-slate-200 bg-slate-50" : "border-rose-200 bg-rose-50"}`}>
+      <div>
+        <p className="text-sm font-black text-r-deep">{label}</p>
+        <p className="text-xs font-bold text-slate-500">تُرسل الأصوات تلقائياً بعد كل رفع أو تسجيل أو حذف، وتُحفظ على جهاز كل طالب بعد تحميلها. أبقِ لوحة المعلم مفتوحة أثناء الحصة ليُعاد إرسالها كل ساعتين ونصف.</p>
+      </div>
+      <button className="btn-primary px-4 py-2 text-sm" disabled={st.state === "uploading"} onClick={() => shareAudio(0)}>📤 إرسال الآن لأجهزة الطلاب</button>
     </div>
   );
 }
@@ -475,6 +498,7 @@ function Dashboard() {
 
       <Collapse title="🎙️ تخصيص الأصوات وتلاوات المعلم">
         <p className="mb-3 font-bold text-slate-500">ارفع ملفاً صوتياً أو سجّل بصوتك ليُستخدم بدلاً من القراءة الآلية عند الضغط على زر الاستماع في كل محطة.</p>
+        <AudioShareBar />
         <h4 className="mb-2 font-black text-r-green">📖 تلاوات وأصوات المحطات</h4>
         <div className="space-y-3">{STATIONS.map((s) => (
           <div key={s.id} className="rounded-2xl border-2 border-emerald-100 bg-r-mint/30 p-3">

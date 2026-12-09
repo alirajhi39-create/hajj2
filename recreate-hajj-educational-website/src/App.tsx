@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { Header, useRoute } from "./components/common";
-import { useStore, actions } from "./store";
+import { useStore, actions, pullTeacherAudio, keepAudioShared } from "./store";
 import { subscribe, TOPIC_PROGRESS, TOPIC_ROSTER, TOPIC_COMP } from "./sync";
 import Home from "./pages/Home";
 import StudentLogin from "./pages/StudentLogin";
@@ -19,6 +19,16 @@ export default function App() {
     actions.refreshShared();
     return subscribe([TOPIC_PROGRESS, TOPIC_COMP], actions.handleRemote, actions.setSync);
   }, [teacher]);
+  // Student devices: download the teacher's uploaded sounds (kept permanently once downloaded)
+  useEffect(() => {
+    pullTeacherAudio();
+    const onVis = () => { if (!document.hidden) pullTeacherAudio(); };
+    document.addEventListener("visibilitychange", onVis);
+    const t = setInterval(pullTeacherAudio, 10 * 60 * 1000);
+    return () => { document.removeEventListener("visibilitychange", onVis); clearInterval(t); };
+  }, []);
+  // Teacher device: keep the audio pack alive on the server while logged in
+  useEffect(() => { if (!teacher) return; keepAudioShared(); const t = setInterval(keepAudioShared, 20 * 60 * 1000); return () => clearInterval(t); }, [teacher]);
   // Every device: learn the class roster once on load
   useEffect(() => {
     import("./sync").then(({ pull }) => pull([TOPIC_ROSTER]).then((ms) => { const r = ms.filter((m) => m.k === "roster").pop(); if (r) actions.handleRemote(r); const sc = ms.filter((m) => m.k === "school").pop(); if (sc) actions.handleRemote(sc); }).catch(() => {}));
