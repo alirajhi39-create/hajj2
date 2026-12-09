@@ -42,6 +42,8 @@ body { font-family: "Cairo", system-ui, sans-serif; color: #1e293b; -webkit-font
 .animate-shake { animation: shake .35s ease-in-out 2; }
 @keyframes fall { 0% { transform: translateY(-10vh) rotate(0); opacity: 1 } 100% { transform: translateY(110vh) rotate(720deg); opacity: .8 } }
 .confetti { position: fixed; top: 0; z-index: 60; pointer-events: none; animation: fall linear forwards; }
+@keyframes dropIn { 0% { transform: translateY(-40px) scale(.8); opacity: 0 } 60% { transform: translateY(4px) scale(1.05); opacity: 1 } 100% { transform: none } }
+.drop-in { animation: dropIn .45s cubic-bezier(.3,1.4,.5,1) both; }
 @keyframes fadeUp { from { opacity: 0; transform: translateY(14px) } to { opacity: 1; transform: none } }
 .fade-up { animation: fadeUp .4s ease-out both; }
 

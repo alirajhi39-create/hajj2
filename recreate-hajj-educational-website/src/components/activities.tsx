@@ -153,34 +153,35 @@ export function OrderActivity({ st, onDone, onAttempt }: P<"order">) {
   );
 }
 
-/* ======================= FILL BLANKS ======================= */
+/* ======================= FILL BLANKS (tap a word → it drops into the blank) ======================= */
 export function FillActivity({ st, onDone, onAttempt }: P<"fill">) {
   const blanks = useMemo(() => st.segments.flat().filter((x): x is { blank: number; answer: string } => typeof x !== "string"), [st]);
   const [words] = useState(() => shuffle(st.words, true));
   const [fill, setFill] = useState<(string | null)[]>(() => blanks.map(() => null));
-  const [active, setActive] = useState<number | null>(null);
-  const [checked, setChecked] = useState<boolean[] | null>(null);
-  const [wrong, setWrong] = useState(0);
-  const [solved, setSolved] = useState(false);
+  const [misses, setMisses] = useState<number[]>(() => blanks.map(() => 0));
+  const [bad, setBad] = useState<{ w: string; i: number } | null>(null);
+  const [dropped, setDropped] = useState<number | null>(null);
+  const current = fill.findIndex((f) => !f);
+  const solved = current < 0;
   const used = (w: string) => fill.includes(w);
+  const per = st.points / blanks.length;
 
-  const place = (w: string, target?: number) => {
-    if (solved || used(w)) return;
-    const idx = target ?? (active !== null && !fill[active] ? active : fill.findIndex((f) => !f));
-    if (idx < 0) return;
-    const b = [...fill]; b[idx] = w; setFill(b); setActive(null); setChecked(null); sfx.click();
-  };
-  const clear = (i: number) => {
-    if (solved) return;
-    if (fill[i]) { const b = [...fill]; b[i] = null; setFill(b); setChecked(null); }
-    else setActive(i);
-  };
-  const check = () => {
-    if (fill.some((f) => !f)) { sfx.wrong(); setChecked(null); return alert("أكمل جميع الفراغات أولاً ✍️"); }
-    const res = blanks.map((b, i) => fill[i] === b.answer);
-    setChecked(res);
-    if (res.every(Boolean)) { setSolved(true); sfx.correct(); setTimeout(() => onDone(penal(st.points, wrong), blanks.length, blanks.length), 1200); }
-    else { setWrong((w) => w + 1); onAttempt(); sfx.wrong(); }
+  const tap = (w: string) => {
+    if (solved || used(w) || bad) return;
+    const i = current;
+    if (w === blanks[i].answer) {
+      const next = [...fill]; next[i] = w;
+      setFill(next); setDropped(i); sfx.correct();
+      if (next.every(Boolean)) {
+        const pts = Math.round(blanks.reduce((a, _, k) => a + (misses[k] === 0 ? per : misses[k] === 1 ? per / 2 : 0), 0));
+        const firstTry = misses.filter((m) => m === 0).length;
+        setTimeout(() => onDone(pts, firstTry, blanks.length), 1300);
+      }
+    } else {
+      setBad({ w, i }); sfx.wrong(); onAttempt();
+      setMisses((m) => m.map((x, k) => (k === i ? x + 1 : x)));
+      setTimeout(() => setBad(null), 900);
+    }
   };
 
   return (
@@ -189,33 +190,50 @@ export function FillActivity({ st, onDone, onAttempt }: P<"fill">) {
         <p className="text-lg font-black text-r-deep">✍️ {st.prompt}</p>
         <ListenBtn text={st.prompt} k={`st-${st.id}`} />
       </div>
-      <div className="flex flex-wrap justify-center gap-3 rounded-2xl border-2 border-dashed border-r-gold/50 bg-r-sand p-4">
-        {words.map((w) => (
-          <button key={w} draggable={!used(w)} onDragStart={(e) => e.dataTransfer.setData("text/plain", w)} onClick={() => place(w)} disabled={used(w)}
-            className={`cursor-pointer rounded-2xl border-2 px-5 py-2.5 text-lg font-black shadow-sm transition ${used(w) ? "border-slate-200 bg-slate-100 text-slate-300" : "border-r-gold bg-white text-r-deep hover:-translate-y-0.5 hover:bg-r-gold/20"}`}>{w}</button>
-        ))}
-      </div>
+
+      {/* sentences with blanks */}
       <div className="space-y-4 rounded-2xl border-2 border-emerald-100 bg-white p-5">
         {st.segments.map((line, li) => (
-          <p key={li} className="text-lg font-bold leading-[3.2rem] text-slate-700 sm:text-xl">
+          <p key={li} className="text-lg font-bold leading-[3.4rem] text-slate-700 sm:text-xl">
             {line.map((seg, si) => {
               if (typeof seg === "string") return <span key={si}>{seg}</span>;
               const i = seg.blank;
-              const c = checked?.[i];
+              const isCur = i === current;
+              const isBad = bad?.i === i;
               return (
-                <button key={si} onClick={() => clear(i)} onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); const w = e.dataTransfer.getData("text/plain"); if (w && !used(w)) { const b = [...fill]; b[i] = w; setFill(b); setChecked(null); sfx.click(); } }}
-                  className={`mx-1 inline-flex min-w-28 cursor-pointer items-center justify-center rounded-xl border-2 border-dashed px-3 py-0.5 align-middle font-black transition ${solved || c === true ? "border-solid border-emerald-500 bg-emerald-50 text-emerald-800" : c === false ? "animate-shake border-solid border-rose-400 bg-rose-50 text-rose-700" : fill[i] ? "border-solid border-r-green bg-r-mint text-r-deep" : active === i ? "border-r-gold bg-r-gold/20" : "border-slate-300 bg-slate-50 text-slate-300"}`}>
-                  {fill[i] ?? "______"}
-                </button>
+                <span key={si} className="relative mx-1 inline-block align-middle">
+                  {isCur && !isBad && <span className="absolute -top-6 left-1/2 -translate-x-1/2 animate-bounce text-lg">👇</span>}
+                  <span className={`inline-flex min-w-28 items-center justify-center rounded-xl border-2 px-3 py-0.5 font-black transition ${fill[i] ? `border-solid border-emerald-500 bg-emerald-50 text-emerald-800 ${dropped === i ? "drop-in" : ""}` : isBad ? "drop-in animate-shake border-solid border-rose-400 bg-rose-50 text-rose-700" : isCur ? "border-dashed border-r-gold bg-r-gold/15 text-r-gold-dark ring-4 ring-r-gold/20" : "border-dashed border-slate-300 bg-slate-50 text-slate-300"}`}>
+                    {fill[i] ?? (isBad ? bad!.w : "______")}
+                    {fill[i] && <span className="mr-1 text-sm">✓</span>}
+                  </span>
+                </span>
               );
             })}
           </p>
         ))}
       </div>
-      <p className="text-center text-sm font-bold text-slate-500">💡 اضغط على الكلمة في الفراغ لإعادتها إلى البطاقات</p>
-      {!solved && <div className="text-center"><button className="btn-primary px-10" onClick={check}>✔️ تحقق من الإجابات</button></div>}
+
+      {/* word bank */}
+      {!solved && (
+        <>
+          <p className="text-center font-black text-r-deep">👆 اضغط على الكلمة المناسبة للفراغ رقم {current + 1} من {blanks.length}</p>
+          <div className="flex flex-wrap justify-center gap-3 rounded-2xl border-2 border-dashed border-r-gold/50 bg-r-sand p-4">
+            {words.map((w) => {
+              const u = used(w);
+              const isBad = bad?.w === w;
+              return (
+                <button key={w} onClick={() => tap(w)} disabled={u || !!bad}
+                  className={`rounded-2xl border-2 px-5 py-3 text-lg font-black shadow-sm transition ${u ? "invisible" : isBad ? "animate-shake border-rose-400 bg-rose-50 text-rose-600" : "cursor-pointer border-r-gold bg-white text-r-deep hover:-translate-y-1 hover:bg-r-gold/20 active:scale-95"}`}>
+                  {w}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
+      {bad && <Feedback ok={false}>❌ «{bad.w}» ليست الكلمة المناسبة لهذا الفراغ — جرّب كلمة أخرى 💪</Feedback>}
       {solved && <Feedback ok>🎉 ممتاز! أكملت جميع الفراغات بشكل صحيح.</Feedback>}
-      {!solved && checked && <Feedback ok={false}>❌ بعض الكلمات في غير مكانها — اضغط على الكلمة الحمراء لإعادتها وجرّب مرة أخرى 💪</Feedback>}
     </div>
   );
 }
