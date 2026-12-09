@@ -59,15 +59,15 @@ function reducer(s: RaceState, m: ChanMsg): RaceState {
       if (old && ((old.done && !p.done) || old.at > p.at)) return s;
       return { ...s, plays: { ...s.plays, [key]: p } };
     }
-    case "start": return { ...s, ...fresh, round: Number(m.round) || 1, phase: "running", start: m._live ? Date.now() : m._t, startLive: m._live, board: null };
-    case "q": return Number(m.round) === s.round && s.phase === "running" && Number(m.i) > s.qi ? { ...s, qi: Number(m.i), qStart: m._live ? Date.now() : m._t, revealed: false, revealAt: null } : s;
+    case "start": return { ...s, ...fresh, round: Number(m.round) || 1, phase: "running", start: m._tl, startLive: m._live, board: null };
+    case "q": return Number(m.round) === s.round && s.phase === "running" && Number(m.i) > s.qi ? { ...s, qi: Number(m.i), qStart: m._tl, revealed: false, revealAt: null } : s;
     case "ans": {
       if (Number(m.round) !== s.round) return s;
       const key = `${s.round}:${m.i}`; const list = s.answered[key] ?? [];
       return list.includes(String(m.pid)) ? s : { ...s, answered: { ...s.answered, [key]: [...list, String(m.pid)] } };
     }
-    case "reveal": return Number(m.round) === s.round && Number(m.i) === s.qi && !s.revealed ? { ...s, revealed: true, revealAt: m._live ? Date.now() : m._t } : s;
-    case "end": return Number(m.round) === s.round && s.phase === "running" ? { ...s, ended: true, endAt: m._live ? Date.now() : m._t } : s;
+    case "reveal": return Number(m.round) === s.round && Number(m.i) === s.qi && !s.revealed ? { ...s, revealed: true, revealAt: m._tl } : s;
+    case "end": return Number(m.round) === s.round && s.phase === "running" ? { ...s, ended: true, endAt: m._tl } : s;
     case "results": return Number(m.round) >= s.round ? { ...s, round: Number(m.round), phase: "results", board: m.board as Board } : s;
     case "lobby": return Number(m.round) >= s.round ? { ...s, ...fresh, round: Number(m.round), phase: "lobby", start: null, startLive: false, board: null } : s;
     default: return s;

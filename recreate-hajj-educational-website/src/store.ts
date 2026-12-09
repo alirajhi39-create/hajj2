@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { STATIONS, LESSON } from "./data";
 import { publish, TOPIC_PROGRESS, TOPIC_ROSTER, TOPIC_COMP, encodeComp, decodeComp, sendRace, type RemoteMsg, type SyncStatus } from "./sync";
 import { idbAll, idbSet } from "./idb";
-import { uploadAudioPack, latestAudioPack, downloadAudioPack } from "./sync";
+import { uploadAudioPack, latestAudioPack, downloadAudioPack, backendReady, neonAudioList, neonAudioGet, neonAudioPut, neonAudioDelete, NEON_AUDIO_LIMIT } from "./sync";
 
 export type StationResult = { points: number; correct: number; total: number; attempts: number; done: boolean; at: number };
 export type Student = {
@@ -300,30 +300,69 @@ export async function setAudio(key: string, dataUrl: string | null): Promise<boo
 /* ---------- distribute teacher audio to student devices ---------- */
 const PACK_V = "hajj-audio-pack-v";
 const SHARED_AT = "hajj-audio-shared-at";
-export type AudioShareStatus = { state: "idle" | "uploading" | "ok" | "error" | "toolarge"; at?: number; size?: number; count?: number };
+export type AudioShareStatus = { state: "idle" | "uploading" | "ok" | "error" | "toolarge" | "unauthorized"; at?: number; size?: number; count?: number; backend?: "neon" | "ntfy"; failed?: string[] };
 let shareStatus: AudioShareStatus = (() => { const at = Number(localStorage.getItem(SHARED_AT) || 0); return at ? { state: "ok", at } : { state: "idle" }; })();
 const shareListeners = new Set<(s: AudioShareStatus) => void>();
 const setShare = (s: AudioShareStatus) => { shareStatus = s; shareListeners.forEach((l) => l(s)); };
 export const onShareStatus = (l: (s: AudioShareStatus) => void) => { shareListeners.add(l); l(shareStatus); return () => { shareListeners.delete(l); }; };
 
 let shareTimer: ReturnType<typeof setTimeout> | undefined;
-/** Teacher: upload all custom sounds as one pack (debounced). */
-export function shareAudio(delay = 2500) {
+const pendingKeys = new Set<string>();
+const VERS = "hajj-audio-vers";
+const getVers = (): Record<string, number> => { try { return JSON.parse(localStorage.getItem(VERS) || "{}"); } catch { return {}; } };
+const setVers = (v: Record<string, number>) => { try { localStorage.setItem(VERS, JSON.stringify(v)); } catch { /* */ } };
+
+/** Neon: upload / delete specific keys (or everything missing on the server when keys = null). */
+async function neonSync(keys: string[] | null) {
+  const map = getAudioMap();
+  const pass = state.settings.password;
+  let list = keys;
+  if (!list) {
+    const server = new Set((await neonAudioList()).map((x) => x.key));
+    list = Object.keys(map).filter((k) => !server.has(k));
+  }
+  const failed: string[] = []; let unauthorized = false; let tooLarge = false;
+  for (const k of list) {
+    if (map[k]) {
+      const r = await neonAudioPut(k, map[k], pass);
+      if (!r.ok) { failed.push(k); if (r.status === 401) unauthorized = true; if (r.status === 413) tooLarge = true; }
+    } else if (!(await neonAudioDelete(k, pass))) failed.push(k);
+  }
+  const count = Object.keys(map).length;
+  if (unauthorized) setShare({ state: "unauthorized", backend: "neon", failed });
+  else if (tooLarge) setShare({ state: "toolarge", backend: "neon", failed });
+  else if (failed.length) setShare({ state: "error", backend: "neon", failed });
+  else { localStorage.setItem(SHARED_AT, String(Date.now())); setShare({ state: "ok", at: Date.now(), count, backend: "neon" }); }
+}
+
+/** Teacher: make custom sounds available on every student device (debounced). */
+export function shareAudio(delay = 2500, key?: string) {
+  if (key) pendingKeys.add(key);
   clearTimeout(shareTimer);
   shareTimer = setTimeout(async () => {
     await audioReady;
     const map = getAudioMap();
     setShare({ state: "uploading", count: Object.keys(map).length });
+    if ((await backendReady) === "neon") {
+      const keys = pendingKeys.size ? [...pendingKeys] : null;
+      pendingKeys.clear();
+      try { await neonSync(keys); } catch { setShare({ state: "error", backend: "neon" }); }
+      return;
+    }
+    pendingKeys.clear();
     const r = await uploadAudioPack(map);
-    if (r.ok) { localStorage.setItem(SHARED_AT, String(Date.now())); localStorage.setItem(PACK_V, String(r.v)); setShare({ state: "ok", at: Date.now(), size: r.size, count: Object.keys(map).length }); }
-    else setShare({ state: r.size > 14.5 * 1024 * 1024 ? "toolarge" : "error", size: r.size });
+    if (r.ok) { localStorage.setItem(SHARED_AT, String(Date.now())); localStorage.setItem(PACK_V, String(r.v)); setShare({ state: "ok", at: Date.now(), size: r.size, count: Object.keys(map).length, backend: "ntfy" }); }
+    else setShare({ state: r.size > 14.5 * 1024 * 1024 ? "toolarge" : "error", size: r.size, backend: "ntfy" });
   }, delay);
 }
-/** Teacher dashboard open: keep the pack alive on the server (attachments expire after ~3h). */
+export const audioFileLimit = async () => ((await backendReady) === "neon" ? NEON_AUDIO_LIMIT : 14.5 * 1024 * 1024);
+/** Teacher dashboard open: Neon → upload anything missing; ntfy → keep the pack alive (expires ~3h). */
 export async function keepAudioShared() {
   await audioReady;
+  if (!Object.keys(getAudioMap()).length) return;
+  if ((await backendReady) === "neon") { if (Date.now() - Number(localStorage.getItem(SHARED_AT) || 0) > 10 * 60 * 1000) shareAudio(500); return; }
   const at = Number(localStorage.getItem(SHARED_AT) || 0);
-  if (Object.keys(getAudioMap()).length && Date.now() - at > 2.5 * 3600 * 1000) shareAudio(500);
+  if (Date.now() - at > 2.5 * 3600 * 1000) shareAudio(500);
 }
 
 let pulling = false;
@@ -333,6 +372,19 @@ export async function pullTeacherAudio() {
   pulling = true;
   try {
     await audioReady;
+    if ((await backendReady) === "neon") {
+      const items = await neonAudioList();
+      const vers = getVers();
+      const keys = new Set(items.map((i) => i.key));
+      for (const k of Object.keys(getAudioMap())) if (!keys.has(k)) { await setAudio(k, null); delete vers[k]; }
+      for (const it of items) {
+        if (vers[it.key] === it.v && getAudioMap()[it.key]) continue;
+        const f = await neonAudioGet(it.key);
+        if (f?.data && (await setAudio(it.key, f.data))) vers[it.key] = f.v;
+      }
+      setVers(vers);
+      return;
+    }
     const latest = await latestAudioPack();
     const have = Number(localStorage.getItem(PACK_V) || 0);
     if (!latest || latest.v <= have) return;

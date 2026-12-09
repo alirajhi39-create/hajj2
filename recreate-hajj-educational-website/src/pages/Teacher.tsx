@@ -3,12 +3,12 @@ import { createPortal } from "react-dom";
 import { nav, Modal, fmtTime, fmtDate } from "../components/common";
 import { STATIONS, STRATEGIES, TOTAL_POINTS, LESSON, FINAL_QUIZ } from "../data";
 import { PrintSheet, StatBox, th, td } from "../components/PrintSheet";
-import { audioReady, shareAudio, keepAudioShared, onShareStatus, type AudioShareStatus } from "../store";
+import { audioReady, shareAudio, keepAudioShared, onShareStatus, audioFileLimit, type AudioShareStatus } from "../store";
 import { prepareSignature } from "../utils/image";
 import { useStore, actions, totalPoints, doneCount, progressPct, isFinished, sectionLabel, getAudioMap, setAudio, type Student, type Settings } from "../store";
 import { sfx, speak, previewAudio, stopSpeak } from "../sound";
 import { useVoiceKey } from "../components/activities";
-import { pull, TOPIC_PROGRESS, TOPIC_COMP, COUNTS, TIMES } from "../sync";
+import { pull, TOPIC_PROGRESS, TOPIC_COMP, COUNTS, TIMES, getBackend } from "../sync";
 import { CertificateCard } from "./Certificate";
 
 type Sec = "all" | "أ" | "ب";
@@ -142,15 +142,16 @@ function AudioRow({ k, label }: { k: string; label: string }) {
   const playingKey = useVoiceKey();
   const save = (blob: Blob) => {
     const r = new FileReader();
-    if (blob.size > 25 * 1024 * 1024) { alert("حجم الملف أكبر من 25 ميجابايت، اختر ملفاً أصغر."); return; }
     setBusy(true);
     r.onload = async () => {
+      const limit = await audioFileLimit();
+      if ((r.result as string).length > limit) { setBusy(false); alert(`حجم الملف كبير على قاعدة البيانات (الحد نحو ${Math.floor((limit * 0.74) / 1024 / 1024 * 10) / 10} ميجابايت للملف). اختر ملفاً أقصر أو بجودة أقل (MP3 أو M4A).`); return; }
       stopSpeak();
       const ok = await setAudio(k, r.result as string);
       setBusy(false);
       if (!ok) alert("تعذّر حفظ الملف في المتصفح. تأكد من عدم استخدام التصفح الخاص (Incognito) ثم حاول مرة أخرى.");
       setHas(ok || !!getAudioMap()[k]);
-      if (ok) shareAudio();
+      if (ok) shareAudio(1500, k);
     };
     r.onerror = () => { setBusy(false); alert("تعذّرت قراءة الملف الصوتي."); };
     r.readAsDataURL(blob);
@@ -173,7 +174,7 @@ function AudioRow({ k, label }: { k: string; label: string }) {
       <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => fileRef.current?.click()}>📁 رفع ملف</button>
       <button className={`${rec ? "btn-red animate-pulse" : "btn-ghost"} px-3 py-1.5 text-xs`} onClick={record}>{rec ? "⏹ إيقاف" : "🎙️ تسجيل"}</button>
       {has && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => previewAudio(getAudioMap()[k], `preview:${k}`)}>{playingKey === `preview:${k}` ? "⏹" : "▶️"}</button>}
-      {has && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={async () => { stopSpeak(); await setAudio(k, null); setHas(false); shareAudio(); }}>🗑️</button>}
+      {has && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={async () => { stopSpeak(); await setAudio(k, null); setHas(false); shareAudio(1500, k); }}>🗑️</button>}
     </div>
   );
 }
@@ -231,16 +232,17 @@ function AudioShareBar() {
   const mb = (n?: number) => (n ? `${(n / 1024 / 1024).toFixed(1)} م.ب` : "");
   const label =
     st.state === "uploading" ? `⏳ جارٍ إرسال الأصوات (${st.count ?? 0}) إلى أجهزة الطلاب...` :
-    st.state === "ok" ? `🟢 الأصوات متاحة لأجهزة الطلاب — آخر إرسال ${st.at ? new Date(st.at).toLocaleTimeString("ar-SA", { hour: "2-digit", minute: "2-digit" }) : ""} ${mb(st.size)}` :
-    st.state === "toolarge" ? `🔴 حجم الأصوات ${mb(st.size)} أكبر من الحد (14.5 م.ب) — احذف أو اختصر بعض الملفات` :
+    st.state === "unauthorized" ? "🔴 رفضت قاعدة البيانات الحفظ: كلمة مرور المعلم في الإعدادات لا تطابق TEACHER_PASSWORD على Vercel" :
+    st.state === "ok" ? `🟢 ${st.backend === "neon" ? "الأصوات محفوظة في قاعدة بيانات Neon ومتاحة لأجهزة الطلاب" : "الأصوات متاحة لأجهزة الطلاب"} — آخر حفظ ${st.at ? new Date(st.at).toLocaleTimeString("ar-SA", { hour: "2-digit", minute: "2-digit" }) : ""} ${mb(st.size)}` :
+    st.state === "toolarge" ? (st.backend === "neon" ? "🔴 أحد الملفات أكبر من حد قاعدة البيانات (~3 م.ب للملف) — اختر ملفاً أقصر" : `🔴 حجم الأصوات ${mb(st.size)} أكبر من الحد (14.5 م.ب) — احذف أو اختصر بعض الملفات`) :
     st.state === "error" ? "🔴 تعذّر الإرسال — تحقق من الإنترنت ثم اضغط «إرسال الآن»" : "⚪ لم تُرسل الأصوات بعد";
   return (
     <div className={`mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 p-3 ${st.state === "ok" ? "border-emerald-200 bg-emerald-50" : st.state === "uploading" ? "border-amber-200 bg-amber-50" : st.state === "idle" ? "border-slate-200 bg-slate-50" : "border-rose-200 bg-rose-50"}`}>
       <div>
         <p className="text-sm font-black text-r-deep">{label}</p>
-        <p className="text-xs font-bold text-slate-500">تُرسل الأصوات تلقائياً بعد كل رفع أو تسجيل أو حذف، وتُحفظ على جهاز كل طالب بعد تحميلها. أبقِ لوحة المعلم مفتوحة أثناء الحصة ليُعاد إرسالها كل ساعتين ونصف.</p>
+        <p className="text-xs font-bold text-slate-500">{st.backend === "neon" ? "تُحفظ الأصوات تلقائياً في قاعدة البيانات بعد كل رفع أو تسجيل أو حذف، وتصل لأجهزة الطلاب دائماً." : "تُرسل الأصوات تلقائياً بعد كل رفع أو تسجيل أو حذف، وتُحفظ على جهاز كل طالب بعد تحميلها. أبقِ لوحة المعلم مفتوحة أثناء الحصة ليُعاد إرسالها كل ساعتين ونصف."}</p>
       </div>
-      <button className="btn-primary px-4 py-2 text-sm" disabled={st.state === "uploading"} onClick={() => shareAudio(0)}>📤 إرسال الآن لأجهزة الطلاب</button>
+      <button className="btn-primary px-4 py-2 text-sm" disabled={st.state === "uploading"} onClick={() => { const ks = Object.keys(getAudioMap()); if (ks.length) ks.forEach((k) => shareAudio(0, k)); else shareAudio(0); }}>📤 إرسال الآن لأجهزة الطلاب</button>
     </div>
   );
 }
@@ -465,7 +467,7 @@ function Dashboard() {
         <div className="mb-4 flex flex-wrap items-center gap-3">
           <span className="text-4xl">👨‍🏫</span>
           <div><h1 className="text-2xl font-black text-r-deep sm:text-3xl">لوحة المعلم — متابعة الطلاب والخيارات</h1><p className="font-bold text-slate-500">{settings.teacher} • {settings.school} • {LESSON.plainTitle}</p></div>
-          <span title={lastSync ? `آخر اتصال: ${fmtDate(lastSync)}` : ""} className={`mr-auto rounded-full px-3 py-1.5 text-xs font-black ${sync === "live" ? "bg-emerald-100 text-emerald-800" : sync === "error" ? "bg-rose-100 text-rose-700" : "bg-amber-100 text-amber-800"}`}>{sync === "live" ? "🟢 مزامنة مباشرة مع أجهزة الطلاب" : sync === "error" ? "🔴 غير متصل" : "🟡 جارٍ الاتصال..."}</span>
+          <span title={lastSync ? `آخر اتصال: ${fmtDate(lastSync)}` : ""} className={`mr-auto rounded-full px-3 py-1.5 text-xs font-black ${sync === "live" ? "bg-emerald-100 text-emerald-800" : sync === "error" ? "bg-rose-100 text-rose-700" : "bg-amber-100 text-amber-800"}`}>{sync === "live" ? (getBackend() === "neon" ? "🟢 متصل بقاعدة بيانات Neon — حفظ تلقائي" : "🟢 مزامنة مباشرة مع أجهزة الطلاب") : sync === "error" ? "🔴 غير متصل" : "🟡 جارٍ الاتصال..."}</span>
         </div>
         <div className="flex flex-wrap gap-2">
           <button className={tb} onClick={() => { actions.publishRoster(); flash("✓ تم حفظ الطلاب ونشر القائمة لأجهزة الطلاب"); }}>💾 حفظ الطلاب</button>
