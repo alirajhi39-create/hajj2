@@ -440,6 +440,13 @@ function EditAttemptModal({ st, a, onClose }: { st: Student; a: AttemptRow; onCl
             </div>
           ))}
         </div>
+        <div className="flex flex-wrap items-center gap-3 rounded-2xl border-2 border-emerald-100 bg-r-mint/40 p-3">
+          <span className="font-black text-r-deep">📌 الحالة:</span>
+          <span className={`rounded-full px-3 py-1 text-sm font-black ${rows.every((r) => r.done) ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}`}>{rows.every((r) => r.done) ? "مكتمل 🏆" : `قيد التقدم (${rows.filter((r) => r.done).length}/12)`}</span>
+          <button className="btn-ghost px-3 py-1.5 text-sm" onClick={() => setRows((r) => r.map((x) => ({ ...x, done: true })))}>✅ تعيين الكل منجزة (مكتمل)</button>
+          <button className="btn-ghost px-3 py-1.5 text-sm" onClick={() => setRows((r) => r.map((x, i) => (x.done ? x : { points: STATIONS[i].points, done: true })))}>⭐ إكمال غير المنجز بالدرجة الكاملة</button>
+          <button className="btn-ghost px-3 py-1.5 text-sm" onClick={() => setRows((r) => r.map((x) => ({ ...x, done: false })))}>↩ قيد التقدم</button>
+        </div>
         <div className="flex flex-wrap items-center gap-3 rounded-2xl bg-r-sand p-3">
           <span className="font-black text-r-deep">📝 التقويم الختامي:</span>
           <select className="input w-48 py-2" value={final} onChange={(e) => setFinal(e.target.value === "" ? "" : +e.target.value)}>
@@ -465,8 +472,30 @@ function StudentReport({ st, editable = false }: { st: Student; editable?: boole
   const [editing, setEditing] = useState<AttemptRow | null>(null);
   const cur = attempts.find((a) => a.id === sel) ?? attempts[attempts.length - 1];
   const best = attempts.reduce<AttemptRow | null>((b, a) => (!b || attemptPoints(a) > attemptPoints(b) ? a : b), null);
+  const [finalPick, setFinalPick] = useState<string>(st.final ? String(st.final.score) : "");
+  useEffect(() => setFinalPick(st.final ? String(st.final.score) : ""), [st.final?.score]); // eslint-disable-line
+  const editCurrent = () => { const a = actions.ensureAttempt(st.id); setSel(a.id); setEditing(a); };
   return (
     <div className="space-y-4">
+      {editable && (
+        <div className="flex flex-wrap items-center gap-2 rounded-2xl border-2 border-r-gold/40 bg-r-sand/60 p-3">
+          <button className="btn-primary px-4 py-2 text-sm" onClick={editCurrent}>📈 تعديل التقدم</button>
+          {!isFinished(st) ? (
+            <>
+              <button className="btn-ghost px-3 py-2 text-sm" onClick={() => { if (confirm(`تعيين حالة ${st.name} إلى «مكتمل» مع إبقاء النقاط الحالية؟`)) { actions.markComplete(st.id, false); sfx.correct(); } }}>✅ تعيين مكتمل (بالنقاط الحالية)</button>
+              <button className="btn-ghost px-3 py-2 text-sm" onClick={() => { if (confirm(`تعيين حالة ${st.name} إلى «مكتمل» ومنح الدرجة الكاملة للمحطات غير المنجزة؟`)) { actions.markComplete(st.id, true); sfx.correct(); } }}>⭐ تعيين مكتمل (بالدرجة الكاملة)</button>
+            </>
+          ) : <span className="rounded-full bg-emerald-100 px-3 py-1.5 text-sm font-black text-emerald-800">الحالة: مكتمل 🏆</span>}
+          <span className="mr-auto flex items-center gap-2">
+            <span className="text-sm font-black text-r-deep">📝 التقويم الختامي:</span>
+            <select className="input w-32 py-1.5" value={finalPick} onChange={(e) => setFinalPick(e.target.value)}>
+              <option value="">لم يؤدِّه</option>
+              {Array.from({ length: FINAL_QUIZ.length + 1 }, (_, n) => <option key={n} value={n}>{n} / {FINAL_QUIZ.length}</option>)}
+            </select>
+            <button className="btn-gold px-3 py-1.5 text-sm" onClick={() => { actions.setFinal(st.id, finalPick === "" ? null : Number(finalPick)); sfx.correct(); }}>{st.final ? "حفظ" : "➕ إضافة"}</button>
+          </span>
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
         {[["الشعبة", sectionLabel(st.section)], ["عدد المحاولات", String(attempts.length)], ["أفضل نتيجة", best ? `${attemptPoints(best)} / ${TOTAL_POINTS}` : "—"], ["المحاولة الحالية", `${totalPoints(st)} / ${TOTAL_POINTS}`], ["التقويم الختامي", st.final ? `${st.final.score} / ${st.final.total}` : "—"]].map(([l, v]) => (
           <div key={l} className="rounded-2xl bg-r-mint p-3 text-center"><p className="text-xs font-bold text-slate-500">{l}</p><p className="font-black text-r-deep">{v}</p></div>
@@ -788,7 +817,8 @@ function Dashboard() {
                   <td className="p-2 text-xs text-slate-500">{fmtDate(s.lastActivity)}</td>
                   <td className="p-2"><div className="flex justify-center gap-1">
                     <button title="عرض تقرير الطالب" className="cursor-pointer rounded-lg bg-r-mint px-2 py-1 hover:bg-emerald-200" onClick={() => setReport(s)}>📄</button>
-                    <button title="تعديل" className="cursor-pointer rounded-lg bg-amber-50 px-2 py-1 hover:bg-amber-100" onClick={() => setEdit({ id: s.id, name: s.name, section: s.section })}>✏️</button>
+                    <button title="تعديل التقدم والحالة والتقويم الختامي" className="cursor-pointer rounded-lg bg-sky-50 px-2 py-1 hover:bg-sky-100" onClick={() => setReport(s)}>📈</button>
+                    <button title="تعديل الاسم والشعبة" className="cursor-pointer rounded-lg bg-amber-50 px-2 py-1 hover:bg-amber-100" onClick={() => setEdit({ id: s.id, name: s.name, section: s.section })}>✏️</button>
                     <button title="حذف" className="cursor-pointer rounded-lg bg-rose-50 px-2 py-1 hover:bg-rose-200" onClick={() => confirm(`حذف الطالب ${s.name}؟`) && actions.deleteStudent(s.id)}>🗑️</button>
                   </div></td>
                 </tr>

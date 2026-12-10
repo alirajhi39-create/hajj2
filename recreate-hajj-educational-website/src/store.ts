@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { STATIONS, LESSON } from "./data";
+import { STATIONS, LESSON, FINAL_QUIZ } from "./data";
 import { getBackend, publish, TOPIC_PROGRESS, TOPIC_ROSTER, TOPIC_COMP, encodeComp, decodeComp, sendRace, type RemoteMsg, type SyncStatus } from "./sync";
 import { idbAll, idbSet } from "./idb";
 import { uploadAudioPack, latestAudioPack, downloadAudioPack, backendReady, neonAudioList, neonAudioGet, neonAudioPut, neonAudioDelete, NEON_AUDIO_LIMIT } from "./sync";
@@ -217,6 +217,7 @@ export const actions = {
     const st = state.students.find((x) => x.id === id);
     if (st) set((s) => ({ deletedAttempts: { ...(s.deletedAttempts ?? {}), ...Object.fromEntries(allAttempts(st).map((a) => [a.id, Date.now()])) } }));
     actions.updateStudent(id, () => ({ results: {}, final: undefined, history: [], attempts: 0, attemptId: undefined, current: 0, startedAt: undefined, finishedAt: undefined, lastActivity: Date.now() }));
+    syncStudent(id, true);
   },
   /** Teacher: delete one attempt. Deleting the current attempt restores the previous one (if any). */
   deleteAttempt(id: string, attemptId: string) {
@@ -233,6 +234,27 @@ export const actions = {
       const history = (x.history ?? []).filter((a) => a.id !== attemptId);
       return { history, attempts: history.length + (x.startedAt ? 1 : 0), lastActivity: Date.now() };
     });
+    syncStudent(id, true);
+  },
+  /** Teacher: make sure the student has a current attempt (creates one if they never started). */
+  ensureAttempt(id: string) {
+    actions.updateStudent(id, (x) => (x.startedAt ? {} : { startedAt: Date.now(), attemptId: uid(), attempts: (x.history?.length ?? 0) + 1, results: {}, current: 0, lastActivity: Date.now() }));
+    return allAttempts(state.students.find((x) => x.id === id)!).slice(-1)[0];
+  },
+  /** Teacher: mark the current attempt as complete. fullMarks → unfinished stations get full points. */
+  markComplete(id: string, fullMarks: boolean) {
+    const a = actions.ensureAttempt(id);
+    const results: Record<number, StationResult> = {};
+    STATIONS.forEach((s) => {
+      const r = a.results[s.id];
+      results[s.id] = { points: r?.done ? r.points : fullMarks ? s.points : r?.points ?? 0, correct: r?.correct ?? 0, total: r?.total ?? 0, attempts: r?.attempts ?? 0, done: true, at: r?.at ?? Date.now() };
+    });
+    actions.editAttempt(id, a.id, results, a.final);
+  },
+  /** Teacher: add / change the final evaluation score of the current attempt. */
+  setFinal(id: string, score: number | null) {
+    const a = actions.ensureAttempt(id);
+    actions.editAttempt(id, a.id, a.results, score === null ? undefined : { score, total: FINAL_QUIZ.length, at: a.final?.at ?? Date.now(), answers: a.final?.answers ?? [] });
   },
   /** Teacher: edit an attempt's station results / final evaluation. */
   editAttempt(id: string, attemptId: string, results: Record<number, StationResult>, final: Student["final"]) {
@@ -240,13 +262,14 @@ export const actions = {
       const cur = currentAttempt(x);
       const allDone = STATIONS.every((s) => results[s.id]?.done);
       if (cur && cur.id === attemptId) {
-        return { results, final, attemptId: cur.id, finishedAt: allDone ? x.finishedAt ?? Date.now() : undefined, lastActivity: Date.now() };
+        return { results, final, attemptId: cur.id, finishedAt: allDone ? x.finishedAt ?? Date.now() : undefined, lastActivity: Date.now(), history: x.history };
       }
       return {
         history: (x.history ?? []).map((a) => (a.id === attemptId ? { ...a, results, final, editedAt: Date.now(), finishedAt: allDone ? a.finishedAt ?? Date.now() : undefined } : a)),
         lastActivity: Date.now(),
       };
     });
+    syncStudent(id, true); // save teacher edits to the database too
   },
   deleteStudent(id: string) { set((s) => ({ students: s.students.filter((x) => x.id !== id), deleted: { ...s.deleted, [id]: Date.now() }, currentId: s.currentId === id ? null : s.currentId })); publishRoster(); },
   publishRoster() { publishRoster(); },
