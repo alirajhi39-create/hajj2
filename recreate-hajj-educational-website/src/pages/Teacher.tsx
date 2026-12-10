@@ -6,6 +6,7 @@ import { PrintSheet, StatBox, th, td } from "../components/PrintSheet";
 import { audioReady, shareAudio, keepAudioShared, onShareStatus, audioFileLimit, type AudioShareStatus } from "../store";
 import { prepareSignature } from "../utils/image";
 import { printNode } from "../utils/printNode";
+import { allAttempts, attemptPoints, attemptDone, attemptCount, type StationResult } from "../store";
 import { useStore, actions, totalPoints, doneCount, progressPct, isFinished, sectionLabel, getAudioMap, setAudio, type Student, type Settings } from "../store";
 import { sfx, speak, previewAudio, stopSpeak } from "../sound";
 import { useVoiceKey } from "../components/activities";
@@ -285,34 +286,141 @@ function SignatureUpload() {
 }
 
 /* ======================= STUDENT REPORT ======================= */
-function StudentReport({ st }: { st: Student }) {
+type AttemptRow = ReturnType<typeof allAttempts>[number];
+
+function AttemptDetails({ a }: { a: AttemptRow }) {
   return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-        {[["الشعبة", sectionLabel(st.section)], ["النقاط", `${totalPoints(st)} / ${TOTAL_POINTS}`], ["التقدم", `${progressPct(st)}%`], ["التقويم الختامي", st.final ? `${st.final.score} / ${st.final.total}` : "—"], ["الوقت", st.startedAt ? fmtTime((st.finishedAt ?? st.lastActivity ?? 0) - st.startedAt) : "—"]].map(([l, v]) => (
-          <div key={l} className="rounded-2xl bg-r-mint p-3 text-center"><p className="text-xs font-bold text-slate-500">{l}</p><p className="font-black text-r-deep">{v}</p></div>
-        ))}
-      </div>
+    <div className="space-y-3">
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead><tr className="bg-r-green text-white"><th className="p-2">المحطة</th><th className="p-2">النقاط</th><th className="p-2">الصحيحة</th><th className="p-2">المحاولات</th><th className="p-2">الحالة</th></tr></thead>
           <tbody>
-            {STATIONS.map((s) => { const r = st.results[s.id]; return (
+            {STATIONS.map((s) => { const r = a.results[s.id]; return (
               <tr key={s.id} className="border-b border-emerald-50 text-center font-bold"><td className="p-2 text-right">{s.icon} {s.id}. {s.title}</td><td className="p-2">{r?.points ?? 0}/{s.points}</td><td className="p-2">{r ? `${r.correct}/${r.total}` : "—"}</td><td className="p-2">{r?.attempts ?? 0}</td><td className="p-2">{r?.done ? "✅" : "⏳"}</td></tr>
             ); })}
           </tbody>
         </table>
       </div>
-      {st.final && (
+      {a.final && (
         <div className="overflow-x-auto">
-          <p className="mb-2 font-black text-r-deep">📝 إجابات التقويم الختامي</p>
-          <table className="w-full text-sm">
-            <tbody>{FINAL_QUIZ.map((q, qi) => { const a = st.final!.answers?.[qi]; return (
-              <tr key={qi} className="border-b border-emerald-50 font-bold"><td className="p-2">{qi + 1}. {q.q}</td><td className="p-2">{a != null && a >= 0 ? q.options[a] : "—"}</td><td className="p-2 text-center">{a === q.correct ? "✅" : "❌"}</td></tr>
-            ); })}</tbody>
-          </table>
+          <p className="mb-2 font-black text-r-deep">📝 التقويم الختامي: {a.final.score}/{a.final.total}</p>
+          {a.final.answers?.length > 0 && (
+            <table className="w-full text-sm">
+              <tbody>{FINAL_QUIZ.map((q, qi) => { const ans = a.final!.answers?.[qi]; return (
+                <tr key={qi} className="border-b border-emerald-50 font-bold"><td className="p-2">{qi + 1}. {q.q}</td><td className="p-2">{ans != null && ans >= 0 ? q.options[ans] : "—"}</td><td className="p-2 text-center">{ans === q.correct ? "✅" : ans != null && ans >= 0 ? "❌" : "—"}</td></tr>
+              ); })}</tbody>
+            </table>
+          )}
         </div>
       )}
+    </div>
+  );
+}
+
+function EditAttemptModal({ st, a, onClose }: { st: Student; a: AttemptRow; onClose: () => void }) {
+  const [rows, setRows] = useState(() => STATIONS.map((s) => ({ points: a.results[s.id]?.points ?? 0, done: !!a.results[s.id]?.done })));
+  const [final, setFinal] = useState<number | "">(a.final ? a.final.score : "");
+  const total = rows.reduce((x, r) => x + (Number(r.points) || 0), 0);
+  const save = () => {
+    const results: Record<number, StationResult> = {};
+    STATIONS.forEach((s, i) => {
+      const old = a.results[s.id];
+      const pts = Math.max(0, Math.min(s.points, Math.round(Number(rows[i].points) || 0)));
+      if (!old && !rows[i].done && pts === 0) return;
+      results[s.id] = { points: pts, correct: old?.correct ?? 0, total: old?.total ?? 0, attempts: old?.attempts ?? 0, done: rows[i].done, at: old?.at ?? Date.now() };
+    });
+    const fin = final === "" ? undefined : { score: Number(final), total: FINAL_QUIZ.length, at: a.final?.at ?? Date.now(), answers: a.final?.answers ?? [] };
+    actions.editAttempt(st.id, a.id, results, fin);
+    sfx.correct(); onClose();
+  };
+  return (
+    <Modal open onClose={onClose} title={`✏️ تعديل المحاولة ${a.n} — ${st.name}`} wide>
+      <div className="space-y-4">
+        <div className="grid gap-2 sm:grid-cols-2">
+          {STATIONS.map((s, i) => (
+            <div key={s.id} className={`flex items-center gap-2 rounded-xl border-2 p-2 ${rows[i].done ? "border-emerald-200 bg-emerald-50/50" : "border-slate-100"}`}>
+              <span className="flex-1 text-sm font-black text-r-deep">{s.icon} {s.id}. {s.title}</span>
+              <input type="number" min={0} max={s.points} value={rows[i].points} onChange={(e) => setRows((r) => r.map((x, k) => (k === i ? { ...x, points: e.target.value === "" ? 0 : Math.max(0, Math.min(s.points, +e.target.value)) } : x)))} className="input w-20 px-2 py-1 text-center" />
+              <span className="text-xs font-bold text-slate-400">/ {s.points}</span>
+              <label className="flex cursor-pointer items-center gap-1 text-xs font-black text-emerald-700"><input type="checkbox" className="accent-teal-700" checked={rows[i].done} onChange={(e) => setRows((r) => r.map((x, k) => (k === i ? { ...x, done: e.target.checked } : x)))} />منجزة</label>
+            </div>
+          ))}
+        </div>
+        <div className="flex flex-wrap items-center gap-3 rounded-2xl bg-r-sand p-3">
+          <span className="font-black text-r-deep">📝 التقويم الختامي:</span>
+          <select className="input w-48 py-2" value={final} onChange={(e) => setFinal(e.target.value === "" ? "" : +e.target.value)}>
+            <option value="">لم يؤدِّه</option>
+            {Array.from({ length: FINAL_QUIZ.length + 1 }, (_, n) => <option key={n} value={n}>{n} / {FINAL_QUIZ.length}</option>)}
+          </select>
+          <span className="mr-auto font-black text-r-gold-dark">المجموع: {total} / {TOTAL_POINTS}</span>
+        </div>
+        <div className="flex gap-2">
+          <button className="btn-primary" onClick={save}>💾 حفظ التعديل</button>
+          <button className="btn-ghost" onClick={onClose}>إلغاء</button>
+          <button className="btn-ghost mr-auto" onClick={() => { setRows(STATIONS.map((s) => ({ points: s.points, done: true }))); }}>⭐ الدرجة الكاملة</button>
+        </div>
+        {a.isCurrent && !isFinished(st) && <p className="text-xs font-bold text-amber-700">ملاحظة: هذه المحاولة ما زالت جارية؛ إذا أكمل الطالب المحطات بعد التعديل فستُحدَّث نتائجه من جهازه.</p>}
+      </div>
+    </Modal>
+  );
+}
+
+function StudentReport({ st, editable = false }: { st: Student; editable?: boolean }) {
+  const attempts = allAttempts(st);
+  const [sel, setSel] = useState<string | null>(attempts.length ? attempts[attempts.length - 1].id : null);
+  const [editing, setEditing] = useState<AttemptRow | null>(null);
+  const cur = attempts.find((a) => a.id === sel) ?? attempts[attempts.length - 1];
+  const best = attempts.reduce<AttemptRow | null>((b, a) => (!b || attemptPoints(a) > attemptPoints(b) ? a : b), null);
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+        {[["الشعبة", sectionLabel(st.section)], ["عدد المحاولات", String(attempts.length)], ["أفضل نتيجة", best ? `${attemptPoints(best)} / ${TOTAL_POINTS}` : "—"], ["المحاولة الحالية", `${totalPoints(st)} / ${TOTAL_POINTS}`], ["التقويم الختامي", st.final ? `${st.final.score} / ${st.final.total}` : "—"]].map(([l, v]) => (
+          <div key={l} className="rounded-2xl bg-r-mint p-3 text-center"><p className="text-xs font-bold text-slate-500">{l}</p><p className="font-black text-r-deep">{v}</p></div>
+        ))}
+      </div>
+
+      <div>
+        <p className="mb-2 font-black text-r-deep">🔁 جميع المحاولات</p>
+        {!attempts.length && <p className="rounded-xl bg-slate-50 p-4 text-center font-bold text-slate-400">لم يبدأ الطالب أي محاولة بعد</p>}
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[640px] text-sm">
+            {attempts.length > 0 && <thead><tr className="bg-r-green text-white">{["#", "التاريخ", "النقاط", "المحطات", "التقويم", "المدة", "الحالة", ...(editable ? ["الإجراءات"] : [])].map((h) => <th key={h} className="p-2">{h}</th>)}</tr></thead>}
+            <tbody>
+              {[...attempts].reverse().map((a) => {
+                const pts = attemptPoints(a); const dn = attemptDone(a);
+                return (
+                  <tr key={a.id} onClick={() => setSel(a.id)} className={`cursor-pointer border-b border-emerald-50 text-center font-bold ${cur?.id === a.id ? "bg-r-gold/15" : "hover:bg-r-mint/40"}`}>
+                    <td className="p-2">{a.n}{best?.id === a.id && attempts.length > 1 && " 🏅"}</td>
+                    <td className="p-2 text-xs">{fmtDate(a.startedAt)}</td>
+                    <td className="p-2 text-r-gold-dark">{pts}/{TOTAL_POINTS}</td>
+                    <td className="p-2">{dn}/12</td>
+                    <td className="p-2">{a.final ? `${a.final.score}/${a.final.total}` : "—"}</td>
+                    <td className="p-2 text-xs">{a.startedAt && (a.finishedAt || a.isCurrent) ? fmtTime((a.finishedAt ?? st.lastActivity ?? 0) - a.startedAt) : "—"}</td>
+                    <td className="p-2"><span className={`rounded-full px-2 py-0.5 text-xs ${a.isCurrent ? "bg-sky-100 text-sky-800" : dn >= 12 ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-500"}`}>{a.isCurrent ? "الحالية" : dn >= 12 ? "مكتملة" : "غير مكتملة"}{a.editedAt ? " ✎" : ""}</span></td>
+                    {editable && (
+                      <td className="p-2" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex justify-center gap-1">
+                          <button title="عرض" className="cursor-pointer rounded-lg bg-r-mint px-2 py-1 hover:bg-emerald-200" onClick={() => setSel(a.id)}>👁️</button>
+                          <button title="تعديل" className="cursor-pointer rounded-lg bg-amber-50 px-2 py-1 hover:bg-amber-100" onClick={() => setEditing(a)}>✏️</button>
+                          <button title="حذف" className="cursor-pointer rounded-lg bg-rose-50 px-2 py-1 hover:bg-rose-200" onClick={() => { if (confirm(`حذف المحاولة ${a.n} للطالب ${st.name}؟${a.isCurrent ? "\n(ستصبح المحاولة السابقة هي الحالية)" : ""}`)) { actions.deleteAttempt(st.id, a.id); setSel(null); } }}>🗑️</button>
+                        </div>
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {cur && (
+        <div className="rounded-2xl border-2 border-emerald-100 p-3">
+          <p className="mb-2 font-black text-r-deep">📋 تفاصيل المحاولة {cur.n} {cur.isCurrent && "(الحالية)"}</p>
+          <AttemptDetails a={cur} />
+        </div>
+      )}
+      {editing && <EditAttemptModal st={st} a={editing} onClose={() => setEditing(null)} />}
     </div>
   );
 }
@@ -447,7 +555,7 @@ function Dashboard() {
 
   const exportCSV = () => {
     const head = ["#", "الاسم", "الشعبة", "المحاولات", "النقاط", "من", "التقدم %", "الحالة", "آخر نشاط", "التقويم الختامي", ...STATIONS.map((s) => `المحطة ${s.id}`)];
-    const rows = filtered.map((s, i) => [i + 1, s.name, sectionLabel(s.section), s.attempts, totalPoints(s), TOTAL_POINTS, progressPct(s), statusOf(s)[0], fmtDate(s.lastActivity), s.final ? `${s.final.score}/${s.final.total}` : "", ...STATIONS.map((st) => s.results[st.id]?.points ?? "")]);
+    const rows = filtered.map((s, i) => [i + 1, s.name, sectionLabel(s.section), attemptCount(s), totalPoints(s), TOTAL_POINTS, progressPct(s), statusOf(s)[0], fmtDate(s.lastActivity), s.final ? `${s.final.score}/${s.final.total}` : "", ...STATIONS.map((st) => s.results[st.id]?.points ?? "")]);
     const csv = "\uFEFF" + [head, ...rows].map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
     download(`نتائج-درس-الحج-${Date.now()}.csv`, csv, "text/csv;charset=utf-8");
     flash("✓ تم تصدير ملف Excel (CSV)");
@@ -575,7 +683,7 @@ function Dashboard() {
                   <td className="p-2">{i + 1}</td>
                   <td className="p-2 text-right font-black text-r-deep">{s.name}</td>
                   <td className="p-2">{sectionLabel(s.section)}</td>
-                  <td className="p-2">{s.attempts}</td>
+                  <td className="p-2"><button className="cursor-pointer rounded-full bg-r-mint px-3 py-0.5 font-black text-r-deep hover:bg-emerald-200" title="عرض جميع المحاولات" onClick={() => setReport(s)}>{attemptCount(s)} 🔁</button></td>
                   <td className="p-2 text-r-gold-dark">{totalPoints(s)}/{TOTAL_POINTS}</td>
                   <td className="p-2"><div className="flex items-center gap-2"><div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-100"><div className="h-full bg-r-green" style={{ width: `${progressPct(s)}%` }} /></div><span className="text-xs">{doneCount(s)}/12</span></div></td>
                   <td className="p-2">{s.final ? <span className="rounded-full bg-r-gold/20 px-2 py-1 text-xs font-black text-r-gold-dark">{s.final.score}/{s.final.total}</span> : "—"}</td>
@@ -618,7 +726,7 @@ function Dashboard() {
           </div>
         </div>
       </Modal>
-      <Modal open={!!report} onClose={() => setReport(null)} title={`📄 تقرير الطالب: ${report?.name ?? ""}`} wide>{report && <><StudentReport st={students.find((x) => x.id === report.id) ?? report} /><button className="btn-gold mt-4" onClick={() => { setPrintStudent(report); setReport(null); }}>🖨️ تقرير الطالب PDF</button></>}</Modal>
+      <Modal open={!!report} onClose={() => setReport(null)} title={`📄 تقرير الطالب: ${report?.name ?? ""}`} wide>{report && <><StudentReport editable st={students.find((x) => x.id === report.id) ?? report} /><button className="btn-gold mt-4" onClick={() => { setPrintStudent(report); setReport(null); }}>🖨️ تقرير الطالب PDF</button></>}</Modal>
       <Modal open={!!edit} onClose={() => setEdit(null)} title="✏️ تعديل بيانات الطالب">
         {edit && (
           <div className="space-y-3">

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { STATIONS, LESSON } from "./data";
-import { publish, TOPIC_PROGRESS, TOPIC_ROSTER, TOPIC_COMP, encodeComp, decodeComp, sendRace, type RemoteMsg, type SyncStatus } from "./sync";
+import { getBackend, publish, TOPIC_PROGRESS, TOPIC_ROSTER, TOPIC_COMP, encodeComp, decodeComp, sendRace, type RemoteMsg, type SyncStatus } from "./sync";
 import { idbAll, idbSet } from "./idb";
 import { uploadAudioPack, latestAudioPack, downloadAudioPack, backendReady, neonAudioList, neonAudioGet, neonAudioPut, neonAudioDelete, NEON_AUDIO_LIMIT } from "./sync";
 
@@ -16,7 +16,10 @@ export type Student = {
   finishedAt?: number;
   lastActivity?: number;
   final?: { score: number; total: number; at: number; answers: number[] };
+  attemptId?: string; // id of the current (latest) attempt
+  history?: Attempt[]; // previous attempts (oldest first)
 };
+export type Attempt = { id: string; startedAt?: number; finishedAt?: number; results: Record<number, StationResult>; final?: Student["final"]; editedAt?: number };
 export type Settings = {
   school: string; grade: string; subject: string; teacher: string;
   sectionA: string; sectionB: string; password: string;
@@ -39,6 +42,7 @@ type State = {
   muted: boolean;
   teacherAuthed: boolean;
   deleted: Record<string, number>;
+  deletedAttempts?: Record<string, number>;
   sync: SyncStatus;
   lastSync?: number;
 };
@@ -98,6 +102,18 @@ export const totalPoints = (st?: Student) => (st ? Object.values(st.results).red
 export const doneCount = (st?: Student) => (st ? Object.values(st.results).filter((r) => r.done).length : 0);
 export const firstUndone = (st: Student) => { const i = STATIONS.findIndex((s) => !st.results[s.id]?.done); return i < 0 ? STATIONS.length : i; };
 export const isFinished = (st?: Student) => !!st && doneCount(st) >= STATIONS.length;
+export const attemptPoints = (a?: { results: Record<number, StationResult> }) => (a ? Object.values(a.results).reduce((x, r) => x + r.points, 0) : 0);
+export const attemptDone = (a?: { results: Record<number, StationResult> }) => (a ? Object.values(a.results).filter((r) => r.done).length : 0);
+export const currentAttempt = (st: Student): Attempt | null =>
+  st.startedAt ? { id: st.attemptId ?? `cur-${st.id}`, startedAt: st.startedAt, finishedAt: st.finishedAt, results: st.results, final: st.final } : null;
+/** All attempts, oldest first; the last one with isCurrent=true is the live attempt. */
+export const allAttempts = (st: Student): (Attempt & { isCurrent: boolean; n: number })[] => {
+  const list: (Attempt & { isCurrent: boolean })[] = [...(st.history ?? []).map((a) => ({ ...a, isCurrent: false }))];
+  const cur = currentAttempt(st);
+  if (cur) list.push({ ...cur, isCurrent: true });
+  return list.map((a, i) => ({ ...a, n: i + 1 }));
+};
+export const attemptCount = (st: Student) => (st.history?.length ?? 0) + (st.startedAt ? 1 : 0);
 export const progressPct = (st?: Student) => Math.round((doneCount(st) / STATIONS.length) * 100);
 export const sectionLabel = (sec: "أ" | "ب") => (sec === "أ" ? state.settings.sectionA : state.settings.sectionB);
 
@@ -109,7 +125,13 @@ function sendStudent(id: string) {
   const st = state.students.find((x) => x.id === id);
   if (!st) return;
   lastSent[id] = Date.now();
-  publish(TOPIC_PROGRESS, { k: "progress", s: { ...st, current: undefined } }, `p-${id}`);
+  const snap: Student = { ...st, current: 0 };
+  if (getBackend() !== "neon") { // ntfy messages are limited to ~4KB → keep only the newest attempts that fit
+    let h = st.history ?? [];
+    while (h.length && JSON.stringify({ ...snap, history: h }).length > 3600) h = h.slice(1);
+    snap.history = h;
+  }
+  publish(TOPIC_PROGRESS, { k: "progress", s: snap }, `p-${id}`);
 }
 function syncStudent(id: string, immediate = false) {
   clearTimeout(timers[id]);
@@ -143,7 +165,7 @@ export const actions = {
     actions.updateStudent(id, (x) => {
       const fresh = !x.startedAt;
       return fresh
-        ? { attempts: x.attempts + 1, results: {}, current: 0, startedAt: Date.now(), finishedAt: undefined, lastActivity: Date.now() }
+        ? { attempts: attemptCount(x) + 1, attemptId: uid(), results: {}, final: undefined, current: 0, startedAt: Date.now(), finishedAt: undefined, lastActivity: Date.now() }
         : { lastActivity: Date.now() };
     });
     set({ currentId: id });
@@ -151,7 +173,11 @@ export const actions = {
     return id;
   },
   newJourney(id: string) {
-    actions.updateStudent(id, (x) => ({ attempts: x.attempts + 1, results: {}, final: undefined, current: 0, startedAt: Date.now(), finishedAt: undefined, lastActivity: Date.now() }));
+    actions.updateStudent(id, (x) => {
+      const cur = currentAttempt(x);
+      const history = cur ? [...(x.history ?? []), cur] : x.history ?? [];
+      return { history, attempts: history.length + 1, attemptId: uid(), results: {}, final: undefined, current: 0, startedAt: Date.now(), finishedAt: undefined, lastActivity: Date.now() };
+    });
     syncStudent(id, true);
   },
   logout() { set({ currentId: null }); },
@@ -187,7 +213,41 @@ export const actions = {
   goTo(id: string, idx: number) { actions.updateStudent(id, () => ({ current: idx })); },
   addStudent(name: string, section: "أ" | "ب") { set((s) => ({ students: [...s.students, newStudent(name, section)] })); publishRoster(); },
   editStudent(id: string, name: string, section: "أ" | "ب") { actions.updateStudent(id, () => ({ name, section, lastActivity: Date.now() })); publishRoster(); },
-  resetStudent(id: string) { actions.updateStudent(id, () => ({ results: {}, final: undefined, current: 0, startedAt: undefined, finishedAt: undefined, lastActivity: Date.now() })); },
+  resetStudent(id: string) {
+    const st = state.students.find((x) => x.id === id);
+    if (st) set((s) => ({ deletedAttempts: { ...(s.deletedAttempts ?? {}), ...Object.fromEntries(allAttempts(st).map((a) => [a.id, Date.now()])) } }));
+    actions.updateStudent(id, () => ({ results: {}, final: undefined, history: [], attempts: 0, attemptId: undefined, current: 0, startedAt: undefined, finishedAt: undefined, lastActivity: Date.now() }));
+  },
+  /** Teacher: delete one attempt. Deleting the current attempt restores the previous one (if any). */
+  deleteAttempt(id: string, attemptId: string) {
+    set((s) => ({ deletedAttempts: { ...(s.deletedAttempts ?? {}), [attemptId]: Date.now() } }));
+    actions.updateStudent(id, (x) => {
+      const cur = currentAttempt(x);
+      if (cur && cur.id === attemptId) {
+        const hist = [...(x.history ?? [])];
+        const prev = hist.pop();
+        return prev
+          ? { history: hist, attempts: hist.length + 1, attemptId: prev.id, results: prev.results, final: prev.final, startedAt: prev.startedAt, finishedAt: prev.finishedAt, current: 0, lastActivity: Date.now() }
+          : { history: [], attempts: 0, attemptId: undefined, results: {}, final: undefined, startedAt: undefined, finishedAt: undefined, current: 0, lastActivity: Date.now() };
+      }
+      const history = (x.history ?? []).filter((a) => a.id !== attemptId);
+      return { history, attempts: history.length + (x.startedAt ? 1 : 0), lastActivity: Date.now() };
+    });
+  },
+  /** Teacher: edit an attempt's station results / final evaluation. */
+  editAttempt(id: string, attemptId: string, results: Record<number, StationResult>, final: Student["final"]) {
+    actions.updateStudent(id, (x) => {
+      const cur = currentAttempt(x);
+      const allDone = STATIONS.every((s) => results[s.id]?.done);
+      if (cur && cur.id === attemptId) {
+        return { results, final, attemptId: cur.id, finishedAt: allDone ? x.finishedAt ?? Date.now() : undefined, lastActivity: Date.now() };
+      }
+      return {
+        history: (x.history ?? []).map((a) => (a.id === attemptId ? { ...a, results, final, editedAt: Date.now(), finishedAt: allDone ? a.finishedAt ?? Date.now() : undefined } : a)),
+        lastActivity: Date.now(),
+      };
+    });
+  },
   deleteStudent(id: string) { set((s) => ({ students: s.students.filter((x) => x.id !== id), deleted: { ...s.deleted, [id]: Date.now() }, currentId: s.currentId === id ? null : s.currentId })); publishRoster(); },
   publishRoster() { publishRoster(); },
   saveSettings(p: Partial<Settings>) {
@@ -241,8 +301,21 @@ export const actions = {
         const byId = s.students.find((x) => x.id === r.id);
         const byName = byId ?? s.students.find((x) => x.name.trim() === r.name.trim() && x.section === r.section && !x.startedAt);
         if (!byName) return { students: [...s.students, { ...r, current: 0 }] };
-        if ((byName.lastActivity ?? 0) > (r.lastActivity ?? 0)) return {};
-        return { students: s.students.map((x) => (x.id === byName.id ? { ...x, ...r, final: r.final, id: x.id, current: x.current } : x)) };
+        const del = s.deletedAttempts ?? {};
+        // history: union by attempt id, newest edit wins, deleted attempts ignored
+        const hist = new Map<string, Attempt>();
+        [...(byName.history ?? []), ...(r.history ?? [])].forEach((a) => {
+          if (!a?.id || del[a.id]) return;
+          const o = hist.get(a.id);
+          if (!o || (a.editedAt ?? 0) > (o.editedAt ?? 0)) hist.set(a.id, a);
+        });
+        const history = [...hist.values()].filter((a) => a.id !== (r.attemptId ?? byName.attemptId)).sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0));
+        const remoteCurDeleted = !!(r.attemptId && del[r.attemptId]);
+        if ((byName.lastActivity ?? 0) > (r.lastActivity ?? 0) || remoteCurDeleted) {
+          const h = [...hist.values()].filter((a) => a.id !== byName.attemptId).sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0));
+          return { students: s.students.map((x) => (x.id === byName.id ? { ...x, history: h, attempts: h.length + (x.startedAt ? 1 : 0) } : x)) };
+        }
+        return { students: s.students.map((x) => (x.id === byName.id ? { ...x, ...r, final: r.final, history, attempts: history.length + (r.startedAt ? 1 : 0), id: x.id, current: x.current } : x)) };
       });
     } else if (m.k === "play" && typeof m.code === "string" && m.p) {
       actions.mergePlay(m.code, m.p as Play);
