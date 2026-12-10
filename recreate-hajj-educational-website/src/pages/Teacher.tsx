@@ -6,7 +6,7 @@ import { PrintSheet, StatBox, th, td } from "../components/PrintSheet";
 import { audioReady, shareAudio, keepAudioShared, onShareStatus, audioFileLimit, type AudioShareStatus } from "../store";
 import { prepareSignature } from "../utils/image";
 import { printNode } from "../utils/printNode";
-import { allAttempts, attemptPoints, attemptDone, attemptCount, type StationResult } from "../store";
+import { allAttempts, attemptPoints, attemptDone, attemptCount, makeBackup, parseBackup, importBackup, type StationResult, type Backup } from "../store";
 import { useStore, actions, totalPoints, doneCount, progressPct, isFinished, sectionLabel, getAudioMap, setAudio, type Student, type Settings } from "../store";
 import { sfx, speak, previewAudio, stopSpeak } from "../sound";
 import { useVoiceKey } from "../components/activities";
@@ -223,6 +223,100 @@ function SettingsPanel() {
         {saved && <span className="animate-pop self-center font-black text-emerald-700">✓ تم الحفظ</span>}
       </div>
     </div>
+  );
+}
+
+/* ======================= BACKUP / RESTORE ======================= */
+function BackupModal({ open, onClose, flash }: { open: boolean; onClose: () => void; flash: (m: string) => void }) {
+  const students = useStore((s) => s.students);
+  const [withAudio, setWithAudio] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<{ b: Backup; name: string } | null>(null);
+  const [mode, setMode] = useState<"merge" | "replace">("merge");
+  const [optSettings, setOptSettings] = useState(true);
+  const [optAudio, setOptAudio] = useState(true);
+  const [err, setErr] = useState("");
+  const ref = useRef<HTMLInputElement>(null);
+
+  const doExport = async () => {
+    setBusy(true);
+    const b = await makeBackup(withAudio);
+    download(`نسخة-احتياطية-درس-الحج-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(b), "application/json");
+    localStorage.setItem("hajj-last-backup", String(Date.now()));
+    setBusy(false); flash("✓ تم حفظ النسخة الاحتياطية على جهازك");
+  };
+  const onFile = async (f?: File) => {
+    if (!f) return;
+    setErr(""); setPending(null);
+    try { const b = parseBackup(await f.text()); setPending({ b, name: f.name }); setOptAudio(!!b.audio); setOptSettings(!!b.settings); }
+    catch (e) { setErr(`⚠️ تعذّرت قراءة الملف: ${e instanceof Error ? e.message : "صيغة غير صحيحة"}`); }
+    if (ref.current) ref.current.value = "";
+  };
+  const doImport = async () => {
+    if (!pending) return;
+    if (mode === "replace" && !confirm("سيتم استبدال جميع بيانات الطلاب الحالية ببيانات الملف. هل أنت متأكد؟")) return;
+    setBusy(true);
+    try {
+      const r = await importBackup(pending.b, mode, { settings: optSettings, audio: optAudio });
+      sfx.win(); flash(`✓ تم استيراد ${r.imported} طالب — الإجمالي الآن ${r.students}`);
+      setPending(null); onClose();
+    } catch { setErr("⚠️ حدث خطأ أثناء الاستيراد"); }
+    setBusy(false);
+  };
+  const last = Number(localStorage.getItem("hajj-last-backup") || 0);
+  const p = pending?.b;
+  const attemptsIn = p ? p.students.reduce((a, x) => a + (x.history?.length ?? 0) + (x.startedAt ? 1 : 0), 0) : 0;
+  const matches = p ? p.students.filter((x) => students.some((y) => y.id === x.id || (y.name.trim() === x.name.trim() && y.section === x.section))).length : 0;
+
+  return (
+    <Modal open={open} onClose={onClose} title="💾 النسخة الاحتياطية — تصدير واستيراد نتائج الطلاب" wide>
+      <div className="grid gap-4 md:grid-cols-2">
+        <div className="rounded-2xl border-2 border-emerald-100 bg-r-mint/40 p-4">
+          <h4 className="mb-1 text-lg font-black text-r-deep">📤 تصدير نسخة احتياطية</h4>
+          <p className="mb-3 text-sm font-bold text-slate-600">يحفظ ملفاً على جهازك يحتوي: جميع الطلاب ({students.length}) بكل محاولاتهم ونتائج التقويم، وإعدادات المدرسة والتوقيع، والمسابقات.</p>
+          <label className="mb-3 flex cursor-pointer items-center gap-2 text-sm font-black text-r-deep"><input type="checkbox" className="h-4 w-4 accent-teal-700" checked={withAudio} onChange={(e) => setWithAudio(e.target.checked)} />تضمين الأصوات المرفوعة ({Object.keys(getAudioMap()).length}) — يكبر حجم الملف</label>
+          <button className="btn-primary w-full" disabled={busy} onClick={doExport}>{busy ? "⏳ جارٍ التجهيز..." : "📤 تنزيل النسخة الاحتياطية"}</button>
+          <p className="mt-2 text-xs font-bold text-slate-500">آخر نسخة احتياطية: {last ? fmtDate(last) : "لم تُحفظ بعد"}</p>
+        </div>
+
+        <div className="rounded-2xl border-2 border-r-gold/50 bg-r-sand/60 p-4">
+          <h4 className="mb-1 text-lg font-black text-r-deep">📥 استيراد / استرجاع</h4>
+          <p className="mb-3 text-sm font-bold text-slate-600">اختر ملف نسخة احتياطية أو ملف «تصدير نتائج الطلاب» السابق (JSON).</p>
+          <input ref={ref} type="file" accept=".json,application/json" className="hidden" onChange={(e) => onFile(e.target.files?.[0])} />
+          <button className="btn-gold w-full" disabled={busy} onClick={() => ref.current?.click()}>📁 اختيار ملف</button>
+          {err && <p className="animate-shake mt-2 text-sm font-black text-rose-600">{err}</p>}
+        </div>
+      </div>
+
+      {p && (
+        <div className="animate-pop mt-4 space-y-3 rounded-2xl border-2 border-emerald-200 bg-white p-4">
+          <p className="font-black text-r-deep">📄 {pending!.name}</p>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {[["الطلاب في الملف", p.students.length], ["المحاولات", attemptsIn], ["موجودون حالياً", matches], ["تاريخ النسخة", p.exportedAt ? new Date(p.exportedAt).toLocaleDateString("ar-SA") : "—"]].map(([l, v]) => (
+              <div key={String(l)} className="rounded-xl bg-r-mint p-2 text-center"><p className="text-xs font-bold text-slate-500">{l}</p><p className="font-black text-r-deep">{v}</p></div>
+            ))}
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <button onClick={() => setMode("merge")} className={`cursor-pointer rounded-2xl border-2 p-3 text-right ${mode === "merge" ? "border-r-green bg-r-mint" : "border-slate-200"}`}>
+              <p className="font-black text-r-deep">🔀 دمج مع البيانات الحالية (مستحسن)</p>
+              <p className="text-xs font-bold text-slate-500">يضيف الطلاب الجدد، ويدمج محاولات الطلاب الموجودين دون حذف شيء.</p>
+            </button>
+            <button onClick={() => setMode("replace")} className={`cursor-pointer rounded-2xl border-2 p-3 text-right ${mode === "replace" ? "border-rose-400 bg-rose-50" : "border-slate-200"}`}>
+              <p className="font-black text-rose-700">♻️ استبدال كامل</p>
+              <p className="text-xs font-bold text-slate-500">يحذف بيانات الطلاب الحالية ويضع بيانات الملف مكانها.</p>
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-4 text-sm font-black text-r-deep">
+            {p.settings && <label className="flex cursor-pointer items-center gap-2"><input type="checkbox" className="h-4 w-4 accent-teal-700" checked={optSettings} onChange={(e) => setOptSettings(e.target.checked)} />استرجاع بيانات المدرسة والتوقيع</label>}
+            {p.audio && <label className="flex cursor-pointer items-center gap-2"><input type="checkbox" className="h-4 w-4 accent-teal-700" checked={optAudio} onChange={(e) => setOptAudio(e.target.checked)} />استرجاع الأصوات ({Object.keys(p.audio).length})</label>}
+          </div>
+          <div className="flex gap-2">
+            <button className="btn-primary" disabled={busy} onClick={doImport}>{busy ? "⏳ جارٍ الاستيراد..." : "📥 استيراد الآن"}</button>
+            <button className="btn-ghost" onClick={() => setPending(null)}>إلغاء</button>
+          </div>
+        </div>
+      )}
+    </Modal>
   );
 }
 
@@ -560,9 +654,11 @@ function Dashboard() {
     download(`نتائج-درس-الحج-${Date.now()}.csv`, csv, "text/csv;charset=utf-8");
     flash("✓ تم تصدير ملف Excel (CSV)");
   };
-  const exportJSON = () => {
-    download(`نتائج-الطلاب-${Date.now()}.json`, JSON.stringify({ lesson: LESSON.plainTitle, exportedAt: new Date().toISOString(), students: filtered }, null, 2), "application/json");
-    flash("✓ تم تصدير نتائج الطلاب");
+  const [backupOpen, setBackupOpen] = useState(false);
+  const exportJSON = async () => {
+    const b = await makeBackup(false);
+    download(`نسخة-احتياطية-نتائج-الطلاب-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(b), "application/json");
+    flash("✓ تم تصدير نتائج الطلاب (يمكن استيرادها لاحقاً)");
   };
   const addStudent = () => {
     if (newName.trim().length < 2) return flash("اكتب اسم الطالب");
@@ -587,6 +683,7 @@ function Dashboard() {
           <button className={tb} onClick={() => setPrint("certs")}>🎓 تقرير الشهادة PDF</button>
           <button className={tb} onClick={() => setPrint("results")}>📈 تقرير تقدم الطلاب PDF</button>
           <button className={tb} onClick={exportJSON}>📤 تصدير نتائج الطلاب</button>
+          <button className={tb} onClick={() => setBackupOpen(true)}>💾 نسخة احتياطية / استيراد</button>
           <button className={tb} onClick={() => setPlanOpen(true)}>📋 خطة الدرس والحلول</button>
           <button className={tb} onClick={exportCSV}>📊 تصدير Excel (CSV)</button>
           <button className="btn-red px-3 py-2 text-xs sm:text-sm" onClick={() => { actions.setTeacher(false); nav("/"); }}>🚪 خروج</button>
@@ -708,6 +805,7 @@ function Dashboard() {
         )}
       </section>
 
+      <BackupModal open={backupOpen} onClose={() => setBackupOpen(false)} flash={flash} />
       <CompetitionModal open={compOpen} onClose={() => setCompOpen(false)} />
       <DrawModal open={drawOpen} onClose={() => setDrawOpen(false)} students={filtered} />
       <Modal open={planOpen} onClose={() => setPlanOpen(false)} title="📋 خطة الدرس والحلول" wide>

@@ -468,3 +468,71 @@ export async function pullTeacherAudio() {
     localStorage.setItem(PACK_V, String(pack.v || latest.v));
   } catch { /* offline */ } finally { pulling = false; }
 }
+
+/* ---------- backup / restore ---------- */
+export type Backup = {
+  app: "hajj-lesson"; version: 2; exportedAt: string;
+  students: Student[]; settings?: Partial<Settings>; competitions?: Competition[];
+  deleted?: Record<string, number>; deletedAttempts?: Record<string, number>;
+  audio?: Record<string, string>;
+};
+export async function makeBackup(includeAudio: boolean): Promise<Backup> {
+  await audioReady;
+  const { password: _p, ...settings } = state.settings; void _p;
+  return {
+    app: "hajj-lesson", version: 2, exportedAt: new Date().toISOString(),
+    students: state.students, settings, competitions: state.competitions,
+    deleted: state.deleted, deletedAttempts: state.deletedAttempts ?? {},
+    ...(includeAudio ? { audio: getAudioMap() } : {}),
+  };
+}
+/** Accepts the full backup format and the older "export results" format. */
+export function parseBackup(text: string): Backup {
+  const j = JSON.parse(text);
+  const students = Array.isArray(j) ? j : j?.students;
+  if (!Array.isArray(students)) throw new Error("لا يحتوي الملف على بيانات طلاب");
+  const clean = students.filter((x: Student) => x && typeof x.id === "string" && typeof x.name === "string" && (x.section === "أ" || x.section === "ب"))
+    .map((x: Student) => ({ ...x, results: x.results ?? {}, attempts: Number(x.attempts) || 0, current: 0 }));
+  if (!clean.length && students.length) throw new Error("صيغة بيانات الطلاب غير صحيحة");
+  return { app: "hajj-lesson", version: 2, exportedAt: j.exportedAt ?? "", students: clean, settings: j.settings, competitions: Array.isArray(j.competitions) ? j.competitions : undefined, deleted: j.deleted, deletedAttempts: j.deletedAttempts, audio: j.audio && typeof j.audio === "object" ? j.audio : undefined };
+}
+
+function mergeStudent(a: Student, b: Student): Student {
+  const base = (b.lastActivity ?? 0) > (a.lastActivity ?? 0) ? b : a;
+  const map = new Map<string, Attempt>();
+  const push = (x?: Attempt | null) => { if (!x?.id) return; const o = map.get(x.id); if (!o || (x.editedAt ?? 0) >= (o.editedAt ?? 0)) map.set(x.id, x); };
+  [a, b].forEach((st) => { (st.history ?? []).forEach(push); push(currentAttempt(st)); });
+  const curId = currentAttempt(base)?.id;
+  const history = [...map.values()].filter((x) => x.id !== curId).sort((x, y) => (x.startedAt ?? 0) - (y.startedAt ?? 0));
+  return { ...base, id: a.id, history, attempts: history.length + (base.startedAt ? 1 : 0), current: 0 };
+}
+
+export async function importBackup(b: Backup, mode: "merge" | "replace", opts: { settings: boolean; audio: boolean }) {
+  let students: Student[];
+  if (mode === "replace") students = b.students.map((x) => ({ ...x, current: 0 }));
+  else {
+    students = [...state.students];
+    for (const inc of b.students) {
+      const i = students.findIndex((x) => x.id === inc.id) >= 0 ? students.findIndex((x) => x.id === inc.id) : students.findIndex((x) => x.name.trim() === inc.name.trim() && x.section === inc.section);
+      if (i < 0) students.push({ ...inc, current: 0 }); else students[i] = mergeStudent(students[i], inc);
+    }
+  }
+  const comps = mode === "replace" ? (b.competitions ?? []) : [...state.competitions, ...(b.competitions ?? []).filter((c) => !state.competitions.some((x) => x.code === c.code))];
+  // imported students should not be hidden by old deletions
+  const deleted = mode === "replace" ? { ...(b.deleted ?? {}) } : { ...state.deleted };
+  students.forEach((x) => { delete deleted[x.id]; });
+  set((s) => ({
+    students, competitions: comps.slice(0, 50), deleted,
+    deletedAttempts: mode === "replace" ? { ...(b.deletedAttempts ?? {}) } : s.deletedAttempts,
+    currentId: students.some((x) => x.id === s.currentId) ? s.currentId : null,
+    settings: opts.settings && b.settings ? { ...s.settings, ...b.settings, password: s.settings.password } : s.settings,
+  }));
+  if (opts.audio && b.audio) {
+    for (const [k, v] of Object.entries(b.audio)) if (typeof v === "string" && v.startsWith("data:")) { await setAudio(k, v); shareAudio(2000, k); }
+  }
+  // share the restored data with the database / student devices
+  publishRoster();
+  if (opts.settings && b.settings && state.teacherAuthed) actions.saveSettings({});
+  if (getBackend() === "neon") students.forEach((x) => { if (x.startedAt || x.history?.length) sendStudent(x.id); });
+  return { students: students.length, imported: b.students.length };
+}
