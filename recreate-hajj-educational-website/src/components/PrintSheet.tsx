@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
+import { printNode } from "../utils/printNode";
 import { createPortal } from "react-dom";
 import { useStore } from "../store";
 import { LESSON } from "../data";
@@ -7,15 +8,15 @@ import { Logo } from "./common";
 /** Full-screen printable report. Print → "Save as PDF" in the browser dialog. */
 export function PrintSheet({ title, subtitle, onClose, children, landscape }: { title: string; subtitle?: string; onClose: () => void; children: ReactNode; landscape?: boolean }) {
   const settings = useStore((s) => s.settings);
+  const ref = useRef<HTMLDivElement>(null);
   return createPortal(
     <div className="print-overlay fixed inset-0 z-[100] overflow-y-auto bg-white p-4" dir="rtl">
-      {!landscape && <style>{`@media print { @page { size: A4 portrait; margin: 10mm; } }`}</style>}
       <div className="no-print sticky top-0 z-10 mb-4 flex flex-wrap items-center gap-3 rounded-2xl bg-r-mint p-3">
-        <button className="btn-gold" onClick={() => window.print()}>🖨️ طباعة / حفظ PDF</button>
+        <button className="btn-gold" onClick={() => ref.current && printNode(ref.current, { landscape, title })}>🖨️ طباعة / حفظ PDF</button>
         <button className="btn-ghost" onClick={onClose}>✕ إغلاق</button>
         <span className="text-sm font-bold text-r-deep">💡 اختر «حفظ بتنسيق PDF» من نافذة الطباعة لحفظ التقرير ملفاً.</span>
       </div>
-      <div className="mx-auto max-w-5xl">
+      <div ref={ref} className="mx-auto max-w-5xl">
         <div className="mb-5 flex items-center gap-4 border-b-4 border-double border-r-gold pb-4">
           <Logo size="h-16 w-16 text-3xl" />
           <div className="flex-1">

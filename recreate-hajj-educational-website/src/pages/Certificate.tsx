@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { printNode } from "../utils/printNode";
 import { nav, Confetti, Logo, fmtTime } from "../components/common";
 import { LESSON, STATIONS, TOTAL_POINTS } from "../data";
 import { useStore, actions, totalPoints, doneCount, progressPct, sectionLabel, type Student, type Settings } from "../store";
@@ -61,6 +62,7 @@ export default function Certificate() {
   const settings = useStore((s) => s.settings);
   const st = students.find((s) => s.id === currentId);
   useEffect(() => { if (!st) nav("/student"); else sfx.win(); }, []); // eslint-disable-line
+  const certRef = useRef<HTMLDivElement>(null);
   if (!st) return null;
   const done = doneCount(st);
   const pts = totalPoints(st);
@@ -102,9 +104,9 @@ export default function Certificate() {
 
       {finished && (
         <>
-          <CertificateCard st={st} settings={settings} />
+          <div ref={certRef}><CertificateCard st={st} settings={settings} /></div>
           <div className="no-print flex flex-wrap justify-center gap-3">
-            <button className="btn-gold px-8" onClick={() => window.print()}>🖨️ طباعة الشهادة / حفظ PDF</button>
+            <button className="btn-gold px-8" onClick={() => certRef.current && printNode(certRef.current, { landscape: true, title: `شهادة تقدير - ${st.name}` })}>🖨️ طباعة الشهادة / حفظ PDF</button>
             <button className="btn-primary px-8" onClick={() => { actions.newJourney(st.id); nav("/journey"); }}>🔄 رحلة جديدة</button>
             <button className="btn-ghost" onClick={() => { actions.logout(); nav("/"); }}>🏠 خروج</button>
           </div>

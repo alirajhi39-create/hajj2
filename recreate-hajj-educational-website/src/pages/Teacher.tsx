@@ -5,6 +5,7 @@ import { STATIONS, STRATEGIES, TOTAL_POINTS, LESSON, FINAL_QUIZ } from "../data"
 import { PrintSheet, StatBox, th, td } from "../components/PrintSheet";
 import { audioReady, shareAudio, keepAudioShared, onShareStatus, audioFileLimit, type AudioShareStatus } from "../store";
 import { prepareSignature } from "../utils/image";
+import { printNode } from "../utils/printNode";
 import { useStore, actions, totalPoints, doneCount, progressPct, isFinished, sectionLabel, getAudioMap, setAudio, type Student, type Settings } from "../store";
 import { sfx, speak, previewAudio, stopSpeak } from "../sound";
 import { useVoiceKey } from "../components/activities";
@@ -319,14 +320,15 @@ function StudentReport({ st }: { st: Student }) {
 /* ======================= PRINT: CERTIFICATES ======================= */
 function PrintOverlay({ students, settings, onClose }: { students: Student[]; settings: Settings; onClose: () => void }) {
   const list = students.filter(isFinished);
+  const ref = useRef<HTMLDivElement>(null);
   return createPortal(
     <div className="print-overlay fixed inset-0 z-[100] overflow-y-auto bg-white p-4" dir="rtl">
       <div className="no-print sticky top-0 z-10 mb-4 flex flex-wrap gap-3 rounded-2xl bg-r-mint p-3">
-        <button className="btn-gold" onClick={() => window.print()}>🖨️ طباعة / حفظ PDF</button>
+        <button className="btn-gold" disabled={!list.length} onClick={() => ref.current && printNode(ref.current, { landscape: true, title: "شهادات التقدير" })}>🖨️ طباعة / حفظ PDF</button>
         <button className="btn-ghost" onClick={onClose}>✕ إغلاق</button>
         <span className="self-center font-bold text-r-deep">{list.length} شهادة للطلاب المكتملين</span>
       </div>
-      {list.length ? list.map((s) => <div key={s.id} className="mb-8" style={{ pageBreakAfter: "always" }}><CertificateCard st={s} settings={settings} /></div>)
+      {list.length ? <div ref={ref}>{list.map((s) => <div key={s.id} className="mb-8" style={{ pageBreakAfter: "always" }}><CertificateCard st={s} settings={settings} /></div>)}</div>
         : <p className="p-10 text-center text-xl font-black text-slate-500">لا يوجد طلاب أتموا الرحلة بعد.</p>}
     </div>,
     document.body,

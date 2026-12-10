@@ -428,7 +428,7 @@ export function CompetitionScreen({ code }: { code: string }) {
       {/* RESULTS */}
       {state.phase === "results" && (
         <section className="card p-6">
-          <Confetti count={70} />
+          {!report && <Confetti count={70} />}
           <h2 className="mb-6 text-center text-3xl font-black text-r-deep">🏆 النتائج النهائية — الجولة {state.round}</h2>
           <Podium board={board} />
           <div className="mt-6 flex flex-wrap justify-center gap-3">
